@@ -25,6 +25,10 @@
     touch-action: none; -webkit-tap-highlight-color: transparent;
   }
   .hidden { display: none !important; }
+  #mini { position: absolute; top: 50px; right: 12px; width: 170px; height: 170px;
+    border: 1px solid var(--line); border-radius: 10px; background: rgba(8,12,24,0.7); }
+  .mapsize { position: absolute; top: 226px; right: 12px; width: 170px; text-align: center;
+    font-size: 11px; letter-spacing: 1px; opacity: 0.8; }
 
   #c { position: fixed; inset: 0; width: 100%; height: 100%; display: block; z-index: 0; }
 
@@ -182,6 +186,8 @@
 
 <!-- In-game HUD -->
 <div id="hud" class="hidden">
+  <canvas id="mini" width="170" height="170"></canvas>
+  <div id="mapSize" class="mapsize"></div>
   <div class="panel">
     <div id="stateTag" class="tag grounded">GROUNDED</div>
     <div class="row"><span>Speed</span><b id="sSpeed">0.0 m/s</b></div>
@@ -226,23 +232,32 @@ const CFG = {
   moveSpeed: 8.5,       // normal ground speed
   sprintSpeed: 14.5,    // held sprint speed (Shift / mobile button)
   groundAccel: 14,      // how snappy ground movement is
-  airAccel: 6,          // air control acceleration (keeps momentum)
+  airAccel: 9,          // air control acceleration (keeps momentum)
+  airSteer: 1.8,        // mid-air steering: how fast momentum turns toward WASD (keeps speed)
   jumpSpeed: 12,
   webAutoJumpHeight: 4.5, // small automatic hop when web is fired from the ground
-  swingLaunchSpeed: 15, // minimum tangential speed when a web attaches
+  swingLaunchSpeed: 22, // minimum tangential speed when a web attaches
   swingAccel: 22,       // tangential input while on the rope
-  webSwingKick: 8.5,    // extra tangential impulse when a web attaches
+  webSwingKick: 12,
+  webPullSpeed: 40,    // after firing, the rope shortens this fast and draws the hero to the anchor (m/s)
+  webPullFrac: 0.6,    // the rope is reeled in to this fraction of its starting length    // extra tangential impulse when a web attaches
   anchorWallOffset: 2.6, // (legacy) pivot offset from a façade; no longer used for the sky anchor
   skyAnchorHeight: 26,  // web attaches this far ABOVE the hero, in the sky, not on the façade
   skyAnchorReach: 9,    // how far the sky anchor sits horizontally toward the target building
-  swingApexAngle: 60,   // target swing angle from vertical (deg); energy assist reaches it
+  swingApexAngle: 38,
+  anchorHeightFrac: 0.4, // web attaches at this fraction of the building's height (0.4 = 40%; try 0.6)
+  minSwingRise: 6,      // a swing always climbs at least this many metres (if the anchor allows)   // target swing angle from vertical (deg); energy assist reaches it
   energyGain: 6,        // how fast the energy assist tops up speed (per second)
-  clingSlide: 1.8,      // wall cling: max slide speed down a façade (m/s)
+  clingSlide: 0.8,      // wall cling: slow slide when not climbing (m/s)
+  climbSpeed: 7.0,      // wall climb speed (hold W)
+  wallCrawlSpeed: 5.5,  // walking sideways along a wall
+  wallRunSpeed: 12,     // running (Shift) along a wall; Shift + W climbs at this speed
+  stickForce: 14,       // how hard the hero is pressed into the façade (m/s²)
   wallJumpPush: 9,      // wall jump: horizontal push away from the façade (m/s)
   pumpImpulse: 7,       // "Swing" with no target = pump momentum
   airDrag: 0.012,       // very light drag so swings don't decay quickly
-  maxSpeed: 62,
-  webRange: 110,        // max web length (m); tall roof edges need more reach
+  maxSpeed: 75,
+  webRange: 150,        // max web length (m); skyscraper roof edges need more reach
   webMin: 3,            // targets closer than this are ignored
   ropeMin: 2.5,
   ropeMax: 80,
@@ -282,7 +297,7 @@ renderer.setSize(window.innerWidth, window.innerHeight, false);
 const scene = new THREE.Scene();
 const SKY = 0xA9D8F2;
 scene.background = new THREE.Color(SKY);
-scene.fog = new THREE.Fog(SKY, 120, 420);
+scene.fog = new THREE.Fog(SKY, 180, 560);
 
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 800);
 
@@ -313,29 +328,54 @@ const rand = mulberry32(2026);
 
 const BLOCK = 44;   // block pitch (centre to centre)
 const HALF = 15;    // half-size of a block footprint → 14 m streets between blocks
-const GRID = 6;     // blocks from -GRID..GRID
+const GRID = 8;     // blocks from -GRID..GRID (bigger city)
 
 const colliders = [];      // {minX,maxX,minZ,maxZ,top}
 const buildingMeshes = []; // used for web raycasting
 
-// Shared unit geometries scaled per building → few allocations, fast on mobile.
-const boxGeo = new THREE.BoxGeometry(1, 1, 1);
-const edgeGeo = new THREE.EdgesGeometry(boxGeo);
-const edgeMat = new THREE.LineBasicMaterial({ color: 0x9FEFFF, transparent: true, opacity: 0.28 });
-const buildingMats = [0x2B3446, 0x34405A, 0x27303F, 0x3A4560, 0x2F3B50, 0x44506B]
-  .map(c => new THREE.MeshLambertMaterial({ color: c }));
+// Procedural window texture (drawn on a canvas, so nothing external to load).
+const TILE = 6;   // metres covered by one texture tile
+function makeWindowTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#2a3346';
+  g.fillRect(0, 0, 256, 256);
+  const cell = 64;
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+    const lit = rand() < 0.35;
+    g.fillStyle = lit ? '#ffe7a0' : '#0e1625';      // lit or dark window
+    g.fillRect(x * cell + 12, y * cell + 12, cell - 24, cell - 26);
+    g.fillStyle = 'rgba(255,255,255,0.10)';          // sill / ledge
+    g.fillRect(x * cell, y * cell + cell - 8, cell, 4);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 4;
+  return t;
+}
+const windowTex = makeWindowTexture();
+const buildingMats = [0xffffff, 0xdfe7f2, 0xcfd9e8, 0xe8e2d8, 0xbfcadb]
+  .map(c => new THREE.MeshLambertMaterial({ color: c, map: windowTex }));
+
+// Box geometry whose UVs scale with the real face size, so windows keep their size.
+function makeBuildingGeometry(w, h, d) {
+  const g = new THREE.BoxGeometry(w, h, d);
+  const uv = g.attributes.uv, n = g.attributes.normal;
+  for (let i = 0; i < uv.count; i++) {
+    const nx = Math.abs(n.getX(i)), ny = Math.abs(n.getY(i));
+    if (ny > 0.5) { uv.setXY(i, uv.getX(i) * w / TILE, uv.getY(i) * d / TILE); continue; }   // roof / base
+    const across = nx > 0.5 ? d : w;                                                       // face width
+    uv.setXY(i, uv.getX(i) * across / TILE, uv.getY(i) * h / TILE);
+  }
+  uv.needsUpdate = true;
+  return g;
+}
 
 function addBuilding(x, z, w, h, d) {
-  const mesh = new THREE.Mesh(boxGeo, buildingMats[Math.floor(rand() * buildingMats.length)]);
-  mesh.scale.set(w, h, d);
+  const mesh = new THREE.Mesh(makeBuildingGeometry(w, h, d), buildingMats[Math.floor(rand() * buildingMats.length)]);
   mesh.position.set(x, h / 2, z);
   scene.add(mesh);
-
-  const edges = new THREE.LineSegments(edgeGeo, edgeMat);
-  edges.scale.set(w, h, d);
-  edges.position.set(x, h / 2, z);
-  scene.add(edges);
-
   buildingMeshes.push(mesh);
   colliders.push({ minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2, top: h });
 }
@@ -345,8 +385,7 @@ for (let i = -GRID; i <= GRID; i++) {
     if (rand() < 0.12) continue;                  // occasional open plaza
     const cx = i * BLOCK, cz = j * BLOCK;
     const w = 9 + rand() * 11, d = 9 + rand() * 11;
-    const tall = rand() < 0.18;
-    const h = tall ? 45 + rand() * 55 : 8 + rand() * 30;
+    const h = 25 + Math.pow(rand(), 1.4) * 150;          // random heights: many low/mid, a few tall
     const ox = (rand() * 2 - 1) * (HALF - w / 2);
     const oz = (rand() * 2 - 1) * (HALF - d / 2);
     addBuilding(cx + ox, cz + oz, w, h, d);
@@ -486,6 +525,11 @@ const state = {
 const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3();
 const tmpC = new THREE.Vector3(), tmpF = new THREE.Vector3();
 const UP = new THREE.Vector3(0, 1, 0);
+const visPos = new THREE.Vector3(SPAWN.x, SPAWN.y, SPAWN.z);   // smoothed position for rendering
+function updateVisualPos(dt) {
+  if (visPos.distanceToSquared(state.pos) > 400) visPos.copy(state.pos);   // teleport: snap
+  else visPos.lerp(state.pos, 1 - Math.exp(-30 * dt));
+}
 
 function resetPlayer() {
   state.pos.copy(SPAWN);
@@ -531,14 +575,14 @@ function resolveWalls() {
       const push = (r - d) / d;
       p.x += dx * push; p.z += dz * push;
       const nx = dx / d, nz = dz / d;
-      touchingWall = true; wallN.set(nx, 0, nz);
+      touchingWall = true; touchCol = c; wallN.set(nx, 0, nz);
       const vn = v.x * nx + v.z * nz;
       if (vn < 0) { v.x -= nx * vn; v.z -= nz * vn; }
     } else {                                            // inside footprint: minimal-axis escape
       const left = p.x - c.minX + r, right = c.maxX - p.x + r;
       const back = p.z - c.minZ + r, front = c.maxZ - p.z + r;
       const m = Math.min(left, right, back, front);
-      touchingWall = true;
+      touchingWall = true; touchCol = c;
       if (m === left)       { p.x = c.minX - r; wallN.set(-1, 0, 0); if (v.x > 0) v.x = 0; }
       else if (m === right) { p.x = c.maxX + r; wallN.set(1, 0, 0);  if (v.x < 0) v.x = 0; }
       else if (m === back)  { p.z = c.minZ - r; wallN.set(0, 0, -1); if (v.z > 0) v.z = 0; }
@@ -550,13 +594,18 @@ function resolveWalls() {
 const _toHit = new THREE.Vector3(), _rad = new THREE.Vector3(), _tan = new THREE.Vector3();
 const wallN = new THREE.Vector3();   // outward normal of the façade touched this frame
 let touchingWall = false;            // any façade contact during this frame's substeps
+let touchCol = null;                 // the building whose façade was touched last
+let clingGrace = 0;                  // keeps cling alive for a moment after a missed contact
 
 // Keeps the swing tall. If the hero is slower than the speed needed to climb to
 // the apex angle from the current height, tangential speed is topped up. This is
 // what makes the pendulum rise instead of just dropping back down.
 function applyEnergyAssist(h) {
   const p = state.pos, a = state.anchor;
-  const apexY = a.y - state.ropeLen * Math.cos(CFG.swingApexAngle * Math.PI / 180);
+  const apexAngle = a.y - state.ropeLen * Math.cos(CFG.swingApexAngle * Math.PI / 180);
+  // Target apex: the usual angle, but at least minSwingRise above the hero and
+  // below the anchor, so both mid-face and roof anchors still produce a swing.
+  const apexY = Math.min(a.y - 0.5, Math.max(p.y + CFG.minSwingRise, apexAngle));
   const needSq = 2 * CFG.gravity * (apexY - p.y);
   if (needSq <= 0) return;                        // already at or above the apex height
   const need = Math.sqrt(needSq);
@@ -644,11 +693,32 @@ function physicsStep(h, input) {
     v.multiplyScalar(Math.exp(-CFG.airDrag * h));
   } else {
     v.y -= CFG.gravity * h;
-    if (state.clinging) v.y = Math.max(v.y, -CFG.clingSlide);
-    if (!state.grounded) {
+    if (state.clinging) {
+      // Wall crawl: W climbs, S drops, other input moves along the façade (Shift runs).
+      const up = (keys.KeyW || keys.ArrowUp) ? 1 : (keys.KeyS || keys.ArrowDown) ? -1 : 0;
+      v.y = up > 0 ? (state.sprinting ? CFG.wallRunSpeed : CFG.climbSpeed)
+                   : up < 0 ? -CFG.climbSpeed * 1.5 : -CFG.clingSlide;
+      tmpC.copy(input).addScaledVector(wallN, -input.dot(wallN));   // input along the wall
+      const wallSpd = state.sprinting ? CFG.wallRunSpeed : CFG.wallCrawlSpeed;
+      v.x = tmpC.x * wallSpd;
+      v.z = tmpC.z * wallSpd;
+      v.addScaledVector(wallN, -CFG.stickForce * h);                // stay pressed to the façade
+    }
+    if (!state.grounded && !state.clinging) {
       const airControl = CFG.airAccel * (state.sprinting ? 1.2 : 1);
       v.x += input.x * airControl * h;
       v.z += input.z * airControl * h;
+
+      // Steering: turn the horizontal momentum toward the held direction, keeping its speed,
+      // so after releasing a web you can still curve left/right.
+      if (input.lengthSq() > 0.01) {
+        const sp = Math.hypot(v.x, v.z);
+        const k = 1 - Math.exp(-CFG.airSteer * h);
+        const nx = v.x + (input.x * sp - v.x) * k;
+        const nz = v.z + (input.z * sp - v.z) * k;
+        const ns = Math.hypot(nx, nz);
+        if (ns > 1e-4) { v.x = nx * sp / ns; v.z = nz * sp / ns; }
+      }
     }
   }
 
@@ -681,6 +751,11 @@ function update(dt) {
   const input = readInput();
   state.sprinting = !!(keys.ShiftLeft || keys.ShiftRight || mobileSprintHeld);
 
+  // Reel pull: right after firing, the rope shortens and draws the hero toward the anchor
+  if (state.attached && reelTarget > 0 && state.ropeLen > reelTarget) {
+    state.ropeLen = Math.max(reelTarget, state.ropeLen - CFG.webPullSpeed * dt);
+  }
+
   // Web length is locked from attachment until release. This keeps the rope
   // from changing size while the player is building a pendulum arc.
   if (state.attached && !state.ropeLocked) {
@@ -702,22 +777,39 @@ function update(dt) {
   }
 
   touchingWall = false;
+  touchCol = null;
   const h = dt / CFG.substeps;
   for (let i = 0; i < CFG.substeps; i++) physicsStep(h, input);
   // Wall cling: airborne, touching a façade, and pushing into it
-  state.clinging = touchingWall && !state.grounded && !state.attached
-    && input.dot(wallN) < -0.3;
+  clingGrace = touchingWall ? 0.12 : Math.max(0, clingGrace - dt);
+  state.clinging = (touchingWall || clingGrace > 0) && !state.grounded && !state.attached;
+
+  // Mantle: climbing up past the roof edge pops the hero onto the roof
+  if (state.clinging && touchCol && (keys.KeyW || keys.ArrowUp) &&
+      state.pos.y - CFG.bodyHalf >= touchCol.top - 0.8) {
+    state.pos.addScaledVector(wallN, -(CFG.bodyRadius + 0.5));   // step onto the roof
+    state.pos.y = touchCol.top + CFG.bodyHalf;
+    state.vel.set(0, 0, 0);
+    state.grounded = true;
+    state.clinging = false;
+    clingGrace = 0;
+    state.airJumpsRemaining = 1;
+    state.graceT = 0;
+  }
 
   if (state.pos.y < -40) resetPlayer();                 // safety respawn
 }
 
 function detach() {
   state.attached = false;
+  reelTarget = 0;
   state.ropeLocked = false;
   state.ropeLen = 0;
   state.swingPlaneNormal.set(0, 0, 0);
   state.swingForward.set(0, 0, 0);
 }
+
+let reelTarget = 0;   // rope length the post-fire reel-in is shortening toward
 
 function attach(pt, wallNormal) {
   state.attached = true;
@@ -737,6 +829,8 @@ function attach(pt, wallNormal) {
   state.graceT = 0.14;
   state.grounded = false;
 
+  reelTarget = Math.max(CFG.ropeMin, state.ropeLen * CFG.webPullFrac);
+
   // Radial direction from the fixed anchor to the character.
   tmpA.subVectors(state.pos, state.anchor);
   if (tmpA.lengthSq() < 1e-6) {
@@ -747,8 +841,7 @@ function attach(pt, wallNormal) {
 
   // Start the swing in the character's forward travel direction, projected
   // onto the rope tangent. This turns running momentum into a forward arc.
-  tmpB.set(state.vel.x, 0, state.vel.z);
-  if (tmpB.lengthSq() < 1e-5) tmpB.copy(camForward()).setY(0);
+  tmpB.copy(camForward()).setY(0);            // launch toward where the camera looks
   if (tmpB.lengthSq() < 1e-5) tmpB.set(0, 0, -1);
   tmpB.normalize();
   tmpB.addScaledVector(tmpA, -tmpB.dot(tmpA));
@@ -855,6 +948,7 @@ function doJump() {
     state.vel.y = CFG.jumpSpeed * 0.9;
     state.pos.addScaledVector(wallN, 0.25);
     state.clinging = false;
+    clingGrace = 0;
     state.airJumpsRemaining = 1;
     state.graceT = 0.12;
     return;
@@ -897,8 +991,7 @@ function updateTarget() {
 
   // Prefer the player's current horizontal travel direction. When stationary,
   // use the camera's forward direction as the intended travel direction.
-  targetForward.set(state.vel.x, 0, state.vel.z);
-  if (targetForward.lengthSq() < 4) targetForward.copy(camForward()).setY(0);
+  targetForward.copy(camForward()).setY(0);   // aim where the camera looks
   if (targetForward.lengthSq() < 1e-5) targetForward.set(0, 0, -1);
   targetForward.normalize();
   targetRight.set(-targetForward.z, 0, targetForward.x).normalize();
@@ -953,9 +1046,11 @@ function updateTarget() {
       if (collider && hit.face && Math.abs(hit.face.normal.y) < 0.5) {
         // Anchor on the TOP EDGE of the building: the roof line directly above
         // the hit point, nudged just outside the façade so the web sits on the edge.
-        pt.y = collider.top + 0.6;
-        pt.addScaledVector(hitNormal, 0.8);
+        pt.y = CFG.anchorHeightFrac * collider.top;   // attach at 80% of the building's height
+        pt.addScaledVector(hitNormal, 0.8);             // sit just outside the façade
       }
+      // The anchor has to be clearly above the hero, or there is no pendulum to swing.
+      if (pt.y < state.pos.y + 3) continue;
 
       const dist = pt.distanceTo(webOrigin);
       // Avoid very short ropes; favour a medium/long side anchor for a visible arc.
@@ -963,7 +1058,7 @@ function updateTarget() {
 
       // Prefer a useful rope length around 26 m, with a slight preference for
       // the less extreme diagonal rays. Either the left or right side may win.
-      const score = Math.abs(dist - 40) + angleDeg * 0.05;
+      const score = Math.abs(dist - 18) + angleDeg * 0.05;   // prefer shorter ropes   // prefer shorter ropes: lower swing
       if (score < bestScore) {
         bestScore = score;
         best = {
@@ -984,13 +1079,26 @@ function updateTarget() {
   }
 }
 
-// Web line (thin cylinder stretched between the shoulder and the anchor)
-const webLine = new THREE.Mesh(
-  new THREE.CylinderGeometry(0.03, 0.03, 1, 6),
-  new THREE.MeshBasicMaterial({ color: PALETTES.red.web })
-);
-webLine.visible = false;
-scene.add(webLine);
+// Flexible web: a few thin strands that sag, wave, and flex, plus a splat at the anchor.
+// Dark strand = the black edge/shadow of the web, white strands = the web itself.
+const WEB_SEGS = 28;
+const webMat = new THREE.LineBasicMaterial({ color: PALETTES.red.web });
+const webEdgeMat = new THREE.LineBasicMaterial({ color: 0x14161c, transparent: true, opacity: 0.6 });
+const webGroup = new THREE.Group();
+webGroup.visible = false;
+scene.add(webGroup);
+const WEB_STRANDS = [
+  { mat: webMat, offset: 0, phase: 0 },   // a single web strand
+].map(cfg => {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array((WEB_SEGS + 1) * 3), 3));
+  const line = new THREE.Line(geo, cfg.mat);
+  webGroup.add(line);
+  return { line, offset: cfg.offset, phase: cfg.phase };
+});
+const webSplat = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+webSplat.visible = false;
+scene.add(webSplat);
 
 // Reticle ring at the target / anchor
 const RING_OK = 0x7CFF6B, RING_BAD = 0xFF5566, RING_ATT = 0x00E5FF;
@@ -1019,54 +1127,67 @@ scene.add(shadow);
 const crossEl = document.getElementById('cross');
 let crossClass = '';
 
-function updateWebVisuals(dt) {
-  const shoulder = tmpC.copy(state.pos).add(tmpF.set(0, 0.6, 0));
+const _wStart = new THREE.Vector3(), _wEnd = new THREE.Vector3(), _wDir = new THREE.Vector3();
+const _wSide = new THREE.Vector3(), _wPt = new THREE.Vector3();
+let webTime = 0;
 
-  // Live aiming guide: camera centre → exact building hit point (or max-range point).
-  if (state.running && !state.attached) {
-    const guideEnd = state.target ? state.target.point : aimPoint;
-    aimLine.geometry.setFromPoints([shoulder, guideEnd]);
-    aimLine.material.color.setHex(state.target ? 0x7CFF6B : 0x7FE8FF);
-    aimLine.visible = true;
-  } else {
-    aimLine.visible = false;
+// Draws the web as a curve: it droops a little under its own weight and wobbles like a real strand.
+function drawWeb(start, end, progress) {
+  _wDir.subVectors(end, start);
+  const len = _wDir.length();
+  if (len < 0.05) { webGroup.visible = false; webSplat.visible = false; return; }
+  _wDir.divideScalar(len);
+  _wSide.set(-_wDir.z, 0, _wDir.x);
+  if (_wSide.lengthSq() < 1e-6) _wSide.set(1, 0, 0);
+  _wSide.normalize();
+  const sag = Math.min(2.4, len * 0.04) * progress;          // longer web sags more
+  webGroup.visible = true;
+  for (const st of WEB_STRANDS) {
+    const arr = st.line.geometry.attributes.position.array;
+    for (let i = 0; i <= WEB_SEGS; i++) {
+      const t = i / WEB_SEGS;
+      const bow = Math.sin(Math.PI * t);                       // 0 at the ends, max in the middle
+      _wPt.lerpVectors(start, end, t);
+      _wPt.y -= sag * bow;                                     // droop
+      const wobble = 0.12 * Math.sin(webTime * 9 + t * 7 + st.phase) * bow * progress;
+      _wPt.addScaledVector(_wSide, st.offset * bow + wobble);  // flex and strand spread
+      arr[i * 3] = _wPt.x; arr[i * 3 + 1] = _wPt.y; arr[i * 3 + 2] = _wPt.z;
+    }
+    st.line.geometry.attributes.position.needsUpdate = true;
+    st.line.geometry.computeBoundingSphere();
   }
+}
 
-  // Missed shot: line shoots toward the aim point, then disappears
+function updateWebVisuals(dt) {
+  webTime += dt;
+  const shoulder = _wStart.copy(visPos).add(tmpF.set(0, 0.6, 0));
+
+  // Missed shot: the strand shoots toward the aim point, then disappears
   if (!state.attached && shot) {
     shot.t += dt;
     if (shot.t > 0.3) shot = null;
     else {
-      const end = tmpA.copy(shoulder).lerp(shot.to, Math.min(1, shot.t / 0.12));
-      const dir = tmpB.subVectors(end, shoulder);
-      const len = dir.length();
-      webLine.visible = len > 0.01;
-      webLine.position.addVectors(shoulder, end).multiplyScalar(0.5);
-      webLine.quaternion.setFromUnitVectors(UP, dir.normalize());
-      webLine.scale.set(1, Math.max(len, 0.001), 1);
+      drawWeb(shoulder, _wEnd.copy(shoulder).lerp(shot.to, Math.min(1, shot.t / 0.12)), 1);
+      webSplat.visible = false;
       reticle.visible = false;
       return;
     }
   }
 
   if (state.attached) {
-    // shoot animation: line extends from shoulder to anchor over 0.15 s
+    // Shoot animation: the strand extends from the shoulder to the anchor over 0.15 s
     if (state.webT < 0.15) state.webT += dt;
     const k = Math.min(1, state.webT / 0.15);
-    const end = tmpA.copy(shoulder).lerp(state.anchorVisual, k);
-
-    const dir = tmpB.subVectors(end, shoulder);
-    const len = dir.length();
-    webLine.visible = len > 0.01;
-    webLine.position.addVectors(shoulder, end).multiplyScalar(0.5);
-    webLine.quaternion.setFromUnitVectors(UP, dir.normalize());
-    webLine.scale.set(1, Math.max(len, 0.001), 1);
+    drawWeb(shoulder, _wEnd.copy(shoulder).lerp(state.anchor, k), k);
+    webSplat.visible = k >= 1;
+    webSplat.position.copy(state.anchor);
 
     reticle.visible = true;
-    reticle.position.copy(state.attached ? state.anchorVisual : state.anchor);
+    reticle.position.copy(state.anchor);
     reticleMat.color.setHex(RING_ATT);
   } else {
-    webLine.visible = false;
+    webGroup.visible = false;
+    webSplat.visible = false;
     if (state.target) {
       reticle.visible = true;
       reticle.position.copy(state.target.point);
@@ -1088,8 +1209,8 @@ function updateCamera(dt) {
   const f = camForward();
   // Blend to a low, upward-looking camera while swinging so the arc's height reads on screen.
   camLow += ((state.attached ? 1 : 0) - camLow) * (1 - Math.exp(-3 * dt));
-  const baseY = state.pos.y + 0.4;
-  const focus = tmpF.set(state.pos.x, baseY + 4.0 * camLow, state.pos.z);
+  const baseY = visPos.y + 0.4;
+  const focus = tmpF.set(visPos.x, baseY + 4.0 * camLow, visPos.z);
   const dist = 8.5 + 1.5 * camLow;
   const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
   const want = tmpC.set(
@@ -1254,7 +1375,7 @@ function setVariant(v) {
   buildCharacter(v);
   suitBtn.textContent = `SUIT · ${PALETTES[v].name.toUpperCase().split(' ')[0]}`;
   document.querySelectorAll('.vbtn').forEach(b => b.classList.toggle('selected', b.dataset.variant === v));
-  webLine.material.color.setHex(PALETTES[v].web);
+  webMat.color.setHex(PALETTES[v].web);
 }
 document.querySelectorAll('.vbtn').forEach(b => {
   b.addEventListener('click', () => setVariant(b.dataset.variant));
@@ -1279,11 +1400,21 @@ function lerpAngle(a, b, t) {
 // Pose targets for the character based on the current state
 function poseTargets() {
   const T = { lean: 0, armR: -0.1, armL: -0.1, elbR: 0.2, elbL: 0.2,
-              legR: 0, legL: 0, kneeR: 0, kneeL: 0, spR: 0, spL: 0 };
+              legR: 0, legL: 0, kneeR: 0, kneeL: 0, spR: 0, spL: 0, lsR: 0, lsL: 0 };
   const sp = Math.hypot(state.vel.x, state.vel.z);
   if (state.attached) {
-    Object.assign(T, { lean: 0.3, armR: -2.6, armL: -2.3, elbR: 0.25, elbL: 0.35,
-                       legR: 0.5, legL: 0.25, kneeR: 0.8, kneeL: 0.6 });
+    // Spider-style swing: body leans into the swing, free arm and back leg trail,
+    // front leg bends; the limbs sway with the pendulum. The web arm is set below.
+    const s = Math.sin(state.phase);
+    Object.assign(T, { lean: 0.55, armL: 0.6 + 0.12 * s, elbL: 0.2,
+                       legR: -0.5 + 0.15 * s, legL: 0.6 - 0.15 * s,
+                       kneeR: 0.9, kneeL: 0.1, lsR: 0, lsL: 0.15 });
+  } else if (state.clinging) {
+    // Spider-style: pressed to the wall, arms reaching up, legs spread and alternating
+    const s = Math.sin(state.phase);
+    Object.assign(T, { lean: 0.25, armR: -2.7 + 0.35 * s, armL: -2.7 - 0.35 * s,
+                       elbR: 0.1, elbL: 0.1, legR: -0.6 + 0.3 * s, legL: -0.6 - 0.3 * s,
+                       kneeR: 0.6, kneeL: 0.6, lsR: -0.35, lsL: 0.35 });
   } else if (!state.grounded) {
     if (state.vel.y > 0.5) {
       Object.assign(T, { lean: 0.12, armR: -1.9, armL: -1.9, elbR: 0.2, elbL: 0.2,
@@ -1306,6 +1437,40 @@ function poseTargets() {
 function approach(obj, prop, target, k) { obj[prop] += (target - obj[prop]) * k; }
 
 let hudTimer = 0;
+let miniTimer = 0;
+
+/* ---------- Minimap ---------- */
+const miniCanvas = document.getElementById('mini');
+const miniCtx = miniCanvas.getContext('2d');
+const MAP_EXT = GRID * BLOCK + HALF;   // half-size of the city in metres
+document.getElementById('mapSize').textContent = `MAP ${MAP_EXT * 2} × ${MAP_EXT * 2} m`;
+
+function drawMinimap() {
+  const W = miniCanvas.width, H = miniCanvas.height;
+  const k = W / (MAP_EXT * 2);
+  const X = x => (x + MAP_EXT) * k, Y = z => (z + MAP_EXT) * k;
+  miniCtx.clearRect(0, 0, W, H);
+  for (const c of colliders) {
+    miniCtx.fillStyle = `rgba(255,255,255,${0.25 + 0.5 * Math.min(1, c.top / 200)})`;
+    miniCtx.fillRect(X(c.minX), Y(c.minZ), (c.maxX - c.minX) * k, (c.maxZ - c.minZ) * k);
+  }
+  // view direction
+  const px = X(visPos.x), py = Y(visPos.z);
+  const f = camForward();
+  miniCtx.strokeStyle = '#00E5FF'; miniCtx.lineWidth = 2;
+  miniCtx.beginPath(); miniCtx.moveTo(px, py); miniCtx.lineTo(px + f.x * 14 * k, py + f.z * 14 * k); miniCtx.stroke();
+  // web anchor
+  if (state.attached) {
+    miniCtx.fillStyle = '#00E5FF';
+    miniCtx.beginPath(); miniCtx.arc(X(state.anchor.x), Y(state.anchor.z), 3, 0, Math.PI * 2); miniCtx.fill();
+  }
+  // player
+  miniCtx.fillStyle = '#FF3B3B';
+  miniCtx.beginPath(); miniCtx.arc(px, py, 4, 0, Math.PI * 2); miniCtx.fill();
+}
+const _sw = new THREE.Vector3(), _down = new THREE.Vector3(0, -1, 0);
+const _qa = new THREE.Quaternion(), _eu = new THREE.Euler();
+
 function updateVisuals(dt) {
   const p = state.pos, v = state.vel;
   const sp = Math.hypot(v.x, v.z);
@@ -1313,12 +1478,27 @@ function updateVisuals(dt) {
   // Facing follows horizontal velocity
   if (sp > 0.8) state.facing = lerpAngle(state.facing, Math.atan2(v.x, v.z), 1 - Math.exp(-10 * dt));
   if (state.grounded) state.phase += sp * dt * 1.6;
+  if (state.attached) state.phase += (sp + Math.abs(v.y)) * dt * 0.6;
+  if (state.clinging) {
+    state.phase += (sp + Math.abs(v.y)) * dt * 0.9;
+    // Face into the wall: the rig's front points toward -wallN
+    state.facing = lerpAngle(state.facing, Math.atan2(-wallN.x, -wallN.z), 1 - Math.exp(-14 * dt));
+  }
 
-  rig.position.set(p.x, p.y - CFG.bodyHalf, p.z);
+  rig.position.set(visPos.x, visPos.y - CFG.bodyHalf, visPos.z);
   rig.rotation.y = state.facing;
 
   // Limb poses (smoothly approached)
   const T = poseTargets();
+  if (state.attached) {
+    _sw.subVectors(state.anchor, state.pos).normalize();
+    _sw.applyAxisAngle(UP, -state.facing);            // world → rig local
+    _qa.setFromUnitVectors(_down, _sw);                 // arm hangs down, rotate toward the anchor
+    _eu.setFromQuaternion(_qa, 'XYZ');
+    T.armR = _eu.x - T.lean;                           // compensate the body lean
+    T.spR = _eu.z;
+    T.elbR = 0.05;                                     // web arm straight
+  }
   const k = 1 - Math.exp(-12 * dt);
   approach(parts.upper.rotation, 'x', T.lean, k);
   approach(parts.armR.rotation, 'x', T.armR, k);
@@ -1331,6 +1511,8 @@ function updateVisuals(dt) {
   approach(parts.legL.rotation, 'x', T.legL, k);
   approach(parts.kneeR.rotation, 'x', T.kneeR, k);
   approach(parts.kneeL.rotation, 'x', T.kneeL, k);
+  approach(parts.legR.rotation, 'z', T.lsR, k);
+  approach(parts.legL.rotation, 'z', T.lsL, k);
 
   // Blob shadow on the surface below
   const surf = surfaceBelow(p.x, p.z, 1e9);
@@ -1375,10 +1557,14 @@ function frame(now) {
     state.yaw += dt * 0.08;                          // slow orbit on the title screen
   }
 
+  updateVisualPos(dt);
   updateCamera(dt);
   updateTarget();
   updateWebVisuals(dt);
   updateVisuals(dt);
+
+  miniTimer -= dt;
+  if (miniTimer <= 0) { miniTimer = 0.1; drawMinimap(); }
 
   renderer.render(scene, camera);
   requestAnimationFrame(frame);
