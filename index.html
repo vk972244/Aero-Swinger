@@ -140,6 +140,11 @@
   #swingBtn.on { background: var(--cyan); color: var(--ink); }
   #jumpBtn { background: var(--red); }
   #jumpBtn.on { background: var(--orange); }
+  #sprintBtn {
+    width: 68px; height: 68px; font-size: 11px;
+    background: #B7791F; border-width: 2px;
+  }
+  #sprintBtn.on { background: #F6C453; color: var(--ink); }
 
   /* Touch controls only on touch-first devices; keyboard hint on desktop */
   @media (pointer: fine) {
@@ -171,7 +176,7 @@
     </div>
 
     <button id="playBtn">PLAY</button>
-    <p class="how">Drag to look. Tap SWING to attach to a building; tap again to release. Jump once more in mid-air for a double jump.</p>
+    <p class="how">Drag to look. Press SWING to auto-hop and attach to a side building; press again to release. Hold Shift to sprint.</p>
   </div>
 </div>
 
@@ -188,13 +193,14 @@
 </div>
 
 <div id="cross"></div>
-<div id="hint">WASD move · Click / F web · Space jump / double-jump · Click / F release · Drag look</div>
+<div id="hint">WASD move · Shift sprint · Click / F web swing · Space jump / double-jump · Drag look</div>
 
 <!-- Touch controls -->
 <div id="joy"><div id="knob"></div></div>
 <div id="controls">
   <button id="swingBtn" class="act">SWING</button>
   <button id="jumpBtn" class="act">JUMP</button>
+  <button id="sprintBtn" class="act">SPRINT</button>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
@@ -217,15 +223,19 @@
 /* ---------- 1. Config ---------- */
 const CFG = {
   gravity: 30,          // m/s²
-  moveSpeed: 8.5,       // ground run speed
+  moveSpeed: 8.5,       // normal ground speed
+  sprintSpeed: 14.5,    // held sprint speed (Shift / mobile button)
   groundAccel: 14,      // how snappy ground movement is
   airAccel: 6,          // air control acceleration (keeps momentum)
   jumpSpeed: 12,
+  webAutoJumpHeight: 1.35, // small automatic hop when web is fired from the ground
+  swingLaunchSpeed: 15, // minimum tangential speed when a web attaches
   swingAccel: 22,       // tangential input while on the rope
-  webSwingKick: 8.5,    // initial tangential impulse when a web attaches
+  webSwingKick: 8.5,    // extra tangential impulse when a web attaches
+  anchorWallOffset: 2.6, // keep the physics pivot outside the wall so the arc clears the façade
   pumpImpulse: 7,       // "Swing" with no target = pump momentum
-  airDrag: 0.02,        // very light drag so swings don't decay quickly
-  maxSpeed: 55,
+  airDrag: 0.012,       // very light drag so swings don't decay quickly
+  maxSpeed: 62,
   webRange: 75,         // max web length (m)
   webMin: 3,            // targets closer than this are ignored
   ropeMin: 2.5,
@@ -446,9 +456,15 @@ const state = {
   vel: new THREE.Vector3(),
   grounded: true,
   attached: false,
+  sprinting: false,
   airJumpsRemaining: 1, // one extra jump while airborne
-  anchor: new THREE.Vector3(),   // web attach point
-  ropeLen: 0,                    // current rope length
+  anchor: new THREE.Vector3(),   // physics pivot, offset slightly out from the façade
+  anchorVisual: new THREE.Vector3(), // visible web endpoint remains on the building surface
+  anchorNormal: new THREE.Vector3(0, 0, 1),
+  ropeLen: 0,                    // fixed for each web attachment
+  ropeLocked: false,
+  swingPlaneNormal: new THREE.Vector3(), // fixed plane normal: keeps the pendulum in a forward arc
+  swingForward: new THREE.Vector3(),      // initial forward tangent direction
   graceT: 0,                     // ignore landings briefly after leaving the ground
   webT: 0,                       // web shoot animation timer
   target: null,                  // {point, dist, valid} from raycast
@@ -470,6 +486,11 @@ function resetPlayer() {
   state.vel.set(0, 0, 0);
   state.grounded = true;
   state.attached = false;
+  state.sprinting = false;
+  state.ropeLocked = false;
+  state.ropeLen = 0;
+  state.swingPlaneNormal.set(0, 0, 0);
+  state.swingForward.set(0, 0, 0);
   state.airJumpsRemaining = 1;
   state.graceT = 0;
   state.yaw = Math.PI / 4;
@@ -518,24 +539,36 @@ function resolveWalls() {
   }
 }
 
-// Inextensible rope: if the body is farther than the rope, project it back onto
-// the sphere and remove the outward (radial) velocity. Tangential velocity is kept,
-// which is what gives the pendulum its momentum.
+// Fixed-length, planar pendulum constraint.
+// The player stays exactly on the rope sphere and inside the initial swing
+// plane. This prevents side-to-side orbiting around the anchor and keeps the
+// motion as one broad forward/backward arc.
 function applyRope() {
-  // Treat an attached web as a taut pendulum constraint. Keeping the player on
-  // the rope sphere every substep prevents the line from going slack and makes
-  // the swing responsive immediately after attachment.
   const p = state.pos, v = state.vel, a = state.anchor;
+  if (state.ropeLen <= 0) return;
+
   tmpA.subVectors(p, a);
+  const hasPlane = state.swingPlaneNormal.lengthSq() > 0.5;
+
+  // Remove any drift out of the saved swing plane before locking rope length.
+  if (hasPlane) {
+    tmpA.addScaledVector(state.swingPlaneNormal, -tmpA.dot(state.swingPlaneNormal));
+  }
+
   const dist = tmpA.length();
-  if (dist < 1e-4 || state.ropeLen <= 0) return;
+  if (dist < 1e-4) return;
 
-  tmpA.divideScalar(dist);                            // n: anchor → player
-  p.copy(a).addScaledVector(tmpA, state.ropeLen);     // exact rope length
+  // Hard positional constraint: anchor-to-player distance is exactly ropeLen.
+  tmpA.multiplyScalar(state.ropeLen / dist);
+  p.copy(a).add(tmpA);
+  tmpA.normalize(); // radial unit vector: anchor -> player
 
-  // A pendulum cannot move along the rope. Preserve all tangential momentum.
-  const radialSpeed = v.dot(tmpA);
-  v.addScaledVector(tmpA, -radialSpeed);
+  // Remove radial velocity (both inward and outward) and any sideways
+  // velocity leaving the fixed swing plane. Tangential momentum is preserved.
+  if (hasPlane) {
+    v.addScaledVector(state.swingPlaneNormal, -v.dot(state.swingPlaneNormal));
+  }
+  v.addScaledVector(tmpA, -v.dot(tmpA));
 }
 
 function physicsStep(h, input) {
@@ -543,43 +576,54 @@ function physicsStep(h, input) {
   const oldFeet = p.y - CFG.bodyHalf;
 
   if (state.attached) {
-    // Pendulum dynamics: gravity and player steering act only along the
-    // tangent plane of the rope. The rope constraint supplies the inward
-    // radial force, so gravity produces a real swinging arc instead of a pull
-    // toward the anchor.
+    // Planar pendulum: gravity is projected onto the saved swing plane, then
+    // onto the tangent of the rope. No spring force or radial steering is used.
     tmpA.subVectors(p, state.anchor);
-    const dist = tmpA.length();
-    if (dist > 1e-4) {
-      tmpA.divideScalar(dist);                         // radial unit vector
+    if (tmpA.lengthSq() > 1e-6) {
+      tmpA.normalize();
+      const hasPlane = state.swingPlaneNormal.lengthSq() > 0.5;
 
-      // Project gravity onto the plane perpendicular to the rope.
+      // Gravity component that can move the player along the pendulum arc.
       tmpB.set(0, -CFG.gravity, 0);
+      if (hasPlane) {
+        tmpB.addScaledVector(state.swingPlaneNormal, -tmpB.dot(state.swingPlaneNormal));
+      }
       tmpB.addScaledVector(tmpA, -tmpB.dot(tmpA));
       v.addScaledVector(tmpB, h);
 
-      // WASD / joystick controls add tangential acceleration while swinging.
-      const along = input.dot(tmpA);
-      tmpC.copy(input).addScaledVector(tmpA, -along);
-      v.addScaledVector(tmpC, CFG.swingAccel * h);
-    }
+      // Player steering is also restricted to the same plane and rope tangent.
+      tmpC.copy(input);
+      if (hasPlane) {
+        tmpC.addScaledVector(state.swingPlaneNormal, -tmpC.dot(state.swingPlaneNormal));
+      }
+      tmpC.addScaledVector(tmpA, -tmpC.dot(tmpA));
+      v.addScaledVector(tmpC, CFG.swingAccel * (state.sprinting ? 1.18 : 1) * h);
 
+      // Keep accumulated velocity purely tangential and planar.
+      if (hasPlane) {
+        v.addScaledVector(state.swingPlaneNormal, -v.dot(state.swingPlaneNormal));
+      }
+      v.addScaledVector(tmpA, -v.dot(tmpA));
+    }
     v.multiplyScalar(Math.exp(-CFG.airDrag * h));
   } else {
     v.y -= CFG.gravity * h;
     if (!state.grounded) {
-      v.x += input.x * CFG.airAccel * h;
-      v.z += input.z * CFG.airAccel * h;
+      const airControl = CFG.airAccel * (state.sprinting ? 1.2 : 1);
+      v.x += input.x * airControl * h;
+      v.z += input.z * airControl * h;
     }
   }
 
   const sp = v.length();
-  if (sp > CFG.maxSpeed) v.multiplyScalar(CFG.maxSpeed / sp);
+  const speedLimit = state.sprinting ? CFG.maxSpeed + 8 : CFG.maxSpeed;
+  if (sp > speedLimit) v.multiplyScalar(speedLimit / sp);
 
   p.addScaledVector(v, h);
   if (state.attached) applyRope();
   resolveWalls();
-  // Wall resolution can move the player slightly; re-apply the rope constraint
-  // so contact with a building cannot silently break the swing.
+  // Re-lock after collision correction so the rope cannot stretch. The saved
+  // plane also prevents the correction from creating a circular orbit.
   if (state.attached) applyRope();
 
   // Floor / roof landing
@@ -590,7 +634,7 @@ function physicsStep(h, input) {
     if (v.y < 0) v.y = 0;
     state.grounded = true;
     state.airJumpsRemaining = 1;
-    if (state.attached) detach();                       // landing ends the swing
+    if (state.attached) detach();
   } else {
     state.grounded = false;
   }
@@ -598,8 +642,11 @@ function physicsStep(h, input) {
 
 function update(dt) {
   const input = readInput();
+  state.sprinting = !!(keys.ShiftLeft || keys.ShiftRight || mobileSprintHeld);
 
-  if (state.attached) {
+  // Web length is locked from attachment until release. This keeps the rope
+  // from changing size while the player is building a pendulum arc.
+  if (state.attached && !state.ropeLocked) {
     if (keys.KeyQ) state.ropeLen = clamp(state.ropeLen - 12 * dt, CFG.ropeMin, CFG.ropeMax);
     if (keys.KeyE) state.ropeLen = clamp(state.ropeLen + 12 * dt, CFG.ropeMin, CFG.ropeMax);
   }
@@ -609,11 +656,12 @@ function update(dt) {
 
   if (state.graceT > 0) state.graceT -= dt;
 
-  // Ground movement: responsive lerp toward the input direction.
+  // Ground movement: responsive lerp toward walk or sprint speed.
   if (state.grounded && !state.attached) {
+    const moveSpeed = state.sprinting ? CFG.sprintSpeed : CFG.moveSpeed;
     const k = 1 - Math.exp(-CFG.groundAccel * dt);
-    state.vel.x += (input.x * CFG.moveSpeed - state.vel.x) * k;
-    state.vel.z += (input.z * CFG.moveSpeed - state.vel.z) * k;
+    state.vel.x += (input.x * moveSpeed - state.vel.x) * k;
+    state.vel.z += (input.z * moveSpeed - state.vel.z) * k;
   }
 
   const h = dt / CFG.substeps;
@@ -622,65 +670,116 @@ function update(dt) {
   if (state.pos.y < -40) resetPlayer();                 // safety respawn
 }
 
-function detach() { state.attached = false; }
+function detach() {
+  state.attached = false;
+  state.ropeLocked = false;
+  state.ropeLen = 0;
+  state.swingPlaneNormal.set(0, 0, 0);
+  state.swingForward.set(0, 0, 0);
+}
 
-function attach(pt) {
-  const wasGrounded = state.grounded;
+function attach(pt, wallNormal) {
   state.attached = true;
-  state.anchor.copy(pt);
-  state.ropeLen = clamp(state.pos.distanceTo(pt), CFG.ropeMin, CFG.ropeMax);
+  state.anchorVisual.copy(pt);
+  state.anchorNormal.copy(wallNormal || new THREE.Vector3().subVectors(state.pos, pt).setY(0).normalize());
+  if (state.anchorNormal.lengthSq() < 1e-5) state.anchorNormal.set(0, 0, 1);
+  state.anchorNormal.normalize();
+  // Important: the visible web still touches the wall, but the physics pivot
+  // sits just outside it. This prevents collision correction from repeatedly
+  // shoving the player toward the wall while the rope pulls back to its sphere.
+  state.anchor.copy(pt).addScaledVector(state.anchorNormal, CFG.anchorWallOffset);
+  state.ropeLen = clamp(state.pos.distanceTo(state.anchor), CFG.ropeMin, CFG.ropeMax);
+  state.ropeLocked = true;
   state.webT = 0;
-  state.graceT = 0.1;
-
-  // Remove only velocity along the rope; keep the player's jump/run momentum.
-  tmpA.subVectors(state.pos, state.anchor).normalize();
-  const radialSpeed = state.vel.dot(tmpA);
-  state.vel.addScaledVector(tmpA, -radialSpeed);
-
-  // Give a newly attached web a deliberate downhill/tangential impulse. This
-  // avoids the common dead-hang case when the player fires while moving almost
-  // directly toward the anchor, where the initial velocity is mostly radial.
-  // Gravity's tangent is the natural direction to begin the pendulum arc.
-  tmpB.set(0, -1, 0);
-  tmpB.addScaledVector(tmpA, -tmpB.dot(tmpA));
-  if (tmpB.lengthSq() < 0.04) {
-    const forward = camForward();
-    tmpB.copy(forward).addScaledVector(tmpA, -forward.dot(tmpA));
-  }
-  if (tmpB.lengthSq() < 0.04) {
-    const right = camRight();
-    tmpB.copy(right).addScaledVector(tmpA, -right.dot(tmpA));
-  }
-  if (tmpB.lengthSq() > 1e-4) {
-    tmpB.normalize();
-    state.vel.addScaledVector(tmpB, CFG.webSwingKick);
-  }
-
-  // If fired from the ground, pop the player clear before the first rope step.
-  if (wasGrounded) state.pos.y += 0.05;
+  state.graceT = 0.14;
   state.grounded = false;
+
+  // Radial direction from the fixed anchor to the character.
+  tmpA.subVectors(state.pos, state.anchor);
+  if (tmpA.lengthSq() < 1e-6) {
+    detach();
+    return;
+  }
+  tmpA.normalize();
+
+  // Start the swing in the character's forward travel direction, projected
+  // onto the rope tangent. This turns running momentum into a forward arc.
+  tmpB.set(state.vel.x, 0, state.vel.z);
+  if (tmpB.lengthSq() < 1e-5) tmpB.copy(camForward()).setY(0);
+  if (tmpB.lengthSq() < 1e-5) tmpB.set(0, 0, -1);
+  tmpB.normalize();
+  tmpB.addScaledVector(tmpA, -tmpB.dot(tmpA));
+
+  if (tmpB.lengthSq() < 1e-5) {
+    tmpB.copy(camRight()).setY(0);
+    tmpB.addScaledVector(tmpA, -tmpB.dot(tmpA));
+  }
+  if (tmpB.lengthSq() < 1e-5) {
+    detach();
+    return;
+  }
+  tmpB.normalize();
+
+  // Lock the swing to one plane defined by the initial radial and forward
+  // tangent directions. This stops the player orbiting around the building.
+  state.swingForward.copy(tmpB);
+  state.swingPlaneNormal.crossVectors(tmpA, tmpB);
+  if (state.swingPlaneNormal.lengthSq() < 1e-5) {
+    state.swingPlaneNormal.copy(camRight()).setY(0);
+    state.swingPlaneNormal.addScaledVector(tmpA, -state.swingPlaneNormal.dot(tmpA));
+  }
+  if (state.swingPlaneNormal.lengthSq() > 1e-5) state.swingPlaneNormal.normalize();
+  else state.swingPlaneNormal.set(0, 0, 0);
+
+  // Deliberately initialise only tangential forward velocity. Radial velocity
+  // is not allowed to pull the character into or away from the wall.
+  const carriedSpeed = Math.max(0, state.vel.dot(tmpB));
+  const requestedSpeed = state.sprinting ? CFG.sprintSpeed : CFG.moveSpeed;
+  const launchSpeed = Math.max(CFG.swingLaunchSpeed, requestedSpeed * 1.25, carriedSpeed);
+  state.vel.copy(tmpB).multiplyScalar(launchSpeed + CFG.webSwingKick);
+
+  // Enforce the exact fixed length immediately before the first physics step.
   applyRope();
 }
 
 function doSwing() {
   if (!state.running) return;
 
-  // Refresh the aim at the exact moment the player fires. This avoids using a
-  // stale target from the previous frame, especially after a quick camera drag.
-  updateTarget();
-
-  // A second press while attached releases the web but preserves swing momentum.
+  // A second web input releases the rope and preserves the swing's momentum.
   if (state.attached) {
     detach();
     return;
   }
 
+  // On the ground, web input performs a short automatic hop. Vertical speed is
+  // intentionally reset to zero before attachment so the launch is converted
+  // into forward/tangential pendulum motion rather than a vertical fling.
+  if (state.grounded) {
+    const move = tmpC.copy(readInput());
+    move.y = 0;
+    if (move.lengthSq() < 0.01) move.copy(camForward()).setY(0);
+    if (move.lengthSq() > 1e-5) move.normalize();
+
+    const runSpeed = state.sprinting ? CFG.sprintSpeed : CFG.moveSpeed;
+    state.vel.x = move.x * runSpeed;
+    state.vel.z = move.z * runSpeed;
+    state.pos.y += CFG.webAutoJumpHeight;
+    state.vel.y = 0;
+    state.grounded = false;
+    state.graceT = 0.16;
+  }
+
+  // Refresh aim after the automatic hop so the web targets a side building
+  // from the player's new position, not an old/stale target.
+  updateTarget();
+
   if (state.target && state.target.valid) {
-    attach(state.target.point);
+    attach(state.target.point, state.target.normal);
     return;
   }
 
-  // No building under the reticle: show a short web-shot so the input is visible.
+  // No building under the reticle: show a short web shot; the auto-hop still
+  // happens when this action was triggered from the ground.
   shot = { t: 0, to: aimPoint.clone() };
 }
 
@@ -730,46 +829,98 @@ const centerNDC = new THREE.Vector2(0, 0);
 const webOrigin = new THREE.Vector3();   // shoulder: where the web leaves the hero
 const webDir = new THREE.Vector3();
 const aimPoint = new THREE.Vector3();    // where the web would go if it misses
+const targetForward = new THREE.Vector3();
+const targetRight = new THREE.Vector3();
+const targetRayDir = new THREE.Vector3();
 let shot = null;                         // miss animation {t, to}
 
 function updateTarget() {
-  // Cast from the centre of the camera view. Using the first visible building
-  // hit directly is more reliable than casting a second, slightly different
-  // ray from the shoulder (which could miss the same face at an oblique angle).
-  raycaster.setFromCamera(centerNDC, camera);
-  raycaster.far = 400;
-  const hits = raycaster.intersectObjects(buildingMeshes, false);
-
+  // The character keeps travelling forward, but webs are deliberately fired
+  // diagonally to the left/right. This avoids the old straight-ahead shot and
+  // makes the rope attach to a side façade for a usable swing arc.
   webOrigin.copy(state.pos).add(tmpF.set(0, 0.6, 0));
   state.target = null;
-  // Use the full camera ray (including pitch) for both targeting and the visible guide.
-  aimPoint.copy(raycaster.ray.origin).addScaledVector(raycaster.ray.direction, CFG.webRange);
 
-  if (!hits.length) return;
+  // Prefer the player's current horizontal travel direction. When stationary,
+  // use the camera's forward direction as the intended travel direction.
+  targetForward.set(state.vel.x, 0, state.vel.z);
+  if (targetForward.lengthSq() < 4) targetForward.copy(camForward()).setY(0);
+  if (targetForward.lengthSq() < 1e-5) targetForward.set(0, 0, -1);
+  targetForward.normalize();
+  targetRight.set(-targetForward.z, 0, targetForward.x).normalize();
 
-  // Attach to a higher point on the same visible façade. Aiming at the
-  // character's own height creates a very low rope whose lowest point can be
-  // below street level, so it looks like the web sticks but the hero cannot
-  // build a useful swing. Keep the hit's façade X/Z and raise only its Y.
-  for (let i = 0; i < hits.length; i++) {
-    const hit = hits[i];
-    const pt = hit.point.clone();
-    const buildingIndex = buildingMeshes.indexOf(hit.object);
-    const collider = buildingIndex >= 0 ? colliders[buildingIndex] : null;
-    if (collider) {
-      const safeRoofY = Math.max(0.5, collider.top - 1.0);
-      const preferredY = state.pos.y + 18;
-      // Top-surface hits remain on the roof; side hits climb toward the roof.
-      if (pt.y < collider.top - 0.25) pt.y = Math.min(safeRoofY, Math.max(pt.y, preferredY));
+  // Rays are swept across both side sectors, never straight ahead. Several
+  // angles help find a building even when the street grid is offset.
+  const sideAngles = [42, 55, 68];
+  let best = null;
+  let bestScore = Infinity;
+  let fallbackSet = false;
+
+  for (const side of [-1, 1]) {
+    for (const angleDeg of sideAngles) {
+      const a = angleDeg * Math.PI / 180;
+      targetRayDir.copy(targetForward).multiplyScalar(Math.cos(a))
+        .addScaledVector(targetRight, side * Math.sin(a));
+      targetRayDir.y = 0.035;
+      targetRayDir.normalize();
+
+      raycaster.set(webOrigin, targetRayDir);
+      raycaster.near = 0.25;
+      raycaster.far = CFG.webRange;
+
+      if (!fallbackSet) {
+        aimPoint.copy(webOrigin).addScaledVector(targetRayDir, CFG.webRange);
+        fallbackSet = true;
+      }
+
+      const hits = raycaster.intersectObjects(buildingMeshes, false);
+      if (!hits.length) continue;
+
+      // The first hit on each side ray is the nearest façade in that direction.
+      const hit = hits[0];
+      const pt = hit.point.clone();
+      const buildingIndex = buildingMeshes.indexOf(hit.object);
+      const collider = buildingIndex >= 0 ? colliders[buildingIndex] : null;
+      // Convert the hit face normal to world space. The physics pivot will be
+      // offset along this outward normal so the pendulum arc does not scrape
+      // or get pushed back into the same façade by wall collision resolution.
+      const hitNormal = hit.face
+        ? hit.face.normal.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize()
+        : new THREE.Vector3().subVectors(webOrigin, pt).setY(0).normalize();
+      if (hitNormal.lengthSq() < 1e-5) hitNormal.set(0, 0, 1);
+
+      if (collider && hit.face && Math.abs(hit.face.normal.y) < 0.5) {
+        // Raise the anchor on the same vertical wall, not in front of it.
+        // This gives the player a longer rope and prevents low, near-ground webs.
+        const safeRoofY = Math.max(1, collider.top - 1.0);
+        const preferredY = state.pos.y + 10;
+        pt.y = Math.min(safeRoofY, Math.max(pt.y, preferredY));
+      }
+
+      const dist = pt.distanceTo(webOrigin);
+      // Avoid very short ropes; favour a medium/long side anchor for a visible arc.
+      if (dist < Math.max(CFG.webMin, 7) || dist > CFG.webRange) continue;
+
+      // Prefer a useful rope length around 26 m, with a slight preference for
+      // the less extreme diagonal rays. Either the left or right side may win.
+      const score = Math.abs(dist - 26) + angleDeg * 0.035;
+      if (score < bestScore) {
+        bestScore = score;
+        best = {
+          point: pt.clone(),
+          normal: hitNormal.clone(),
+          dist,
+          valid: true,
+          side: side < 0 ? 'LEFT' : 'RIGHT',
+          angle: angleDeg
+        };
+      }
     }
+  }
 
-    const dist = pt.distanceTo(webOrigin);
-    if (dist > CFG.webRange) continue;
-    if (dist >= CFG.webMin) {
-      state.target = { point: pt, dist, valid: true };
-      aimPoint.copy(pt);
-      return;
-    }
+  if (best) {
+    state.target = best;
+    aimPoint.copy(best.point);
   }
 }
 
@@ -814,7 +965,7 @@ function updateWebVisuals(dt) {
   // Live aiming guide: camera centre → exact building hit point (or max-range point).
   if (state.running && !state.attached) {
     const guideEnd = state.target ? state.target.point : aimPoint;
-    aimLine.geometry.setFromPoints([camera.position, guideEnd]);
+    aimLine.geometry.setFromPoints([shoulder, guideEnd]);
     aimLine.material.color.setHex(state.target ? 0x7CFF6B : 0x7FE8FF);
     aimLine.visible = true;
   } else {
@@ -842,7 +993,7 @@ function updateWebVisuals(dt) {
     // shoot animation: line extends from shoulder to anchor over 0.15 s
     if (state.webT < 0.15) state.webT += dt;
     const k = Math.min(1, state.webT / 0.15);
-    const end = tmpA.copy(shoulder).lerp(state.anchor, k);
+    const end = tmpA.copy(shoulder).lerp(state.anchorVisual, k);
 
     const dir = tmpB.subVectors(end, shoulder);
     const len = dir.length();
@@ -852,7 +1003,7 @@ function updateWebVisuals(dt) {
     webLine.scale.set(1, Math.max(len, 0.001), 1);
 
     reticle.visible = true;
-    reticle.position.copy(state.anchor);
+    reticle.position.copy(state.attached ? state.anchorVisual : state.anchor);
     reticleMat.color.setHex(RING_ATT);
   } else {
     webLine.visible = false;
@@ -897,6 +1048,7 @@ function updateCamera(dt) {
 /* ---------- 8. Input ---------- */
 const keys = {};
 const actions = { jump: false, swing: false };
+let mobileSprintHeld = false;
 const joy = { x: 0, y: 0 };
 const inputVec = new THREE.Vector3();
 
@@ -923,12 +1075,15 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keyup', e => { keys[e.code] = false; });
 window.addEventListener('blur', () => {
   for (const k in keys) keys[k] = false;
+  mobileSprintHeld = false;
+  const sprintButton = document.getElementById('sprintBtn');
+  if (sprintButton) sprintButton.classList.remove('on');
   joy.x = 0; joy.y = 0;
 });
 
 // Mouse wheel adjusts rope length while swinging
 window.addEventListener('wheel', e => {
-  if (!state.attached) return;
+  if (!state.attached || state.ropeLocked) return;
   state.ropeLen = clamp(state.ropeLen + e.deltaY * 0.01, CFG.ropeMin, CFG.ropeMax);
 }, { passive: true });
 
@@ -1001,6 +1156,22 @@ function bindButton(el, onPress) {
 bindButton(document.getElementById('jumpBtn'), () => { actions.jump = true; });
 bindButton(document.getElementById('swingBtn'), () => { actions.swing = true; });
 
+// Sprint is a hold action on touch devices, matching Shift on desktop.
+const sprintBtn = document.getElementById('sprintBtn');
+sprintBtn.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  mobileSprintHeld = true;
+  sprintBtn.classList.add('on');
+  try { sprintBtn.setPointerCapture(e.pointerId); } catch (_) {}
+});
+const releaseSprint = () => {
+  mobileSprintHeld = false;
+  sprintBtn.classList.remove('on');
+};
+sprintBtn.addEventListener('pointerup', releaseSprint);
+sprintBtn.addEventListener('pointercancel', releaseSprint);
+sprintBtn.addEventListener('lostpointercapture', releaseSprint);
+
 /* ---------- 9. UI wiring, HUD, main loop ---------- */
 const overlay = document.getElementById('overlay');
 const hud = document.getElementById('hud');
@@ -1057,7 +1228,7 @@ function poseTargets() {
                          legR: 0.1, legL: -0.1, kneeR: 0.2, kneeL: 0.2 });
     }
   } else {
-    const amp = Math.min(1, sp / CFG.moveSpeed);
+    const amp = Math.min(1, sp / (state.sprinting ? CFG.sprintSpeed : CFG.moveSpeed));
     const s = Math.sin(state.phase) * amp;
     Object.assign(T, { lean: 0.05 + amp * 0.1, armR: -s * 0.6, armL: s * 0.6,
                        elbR: 0.25 + amp * 0.2, elbL: 0.25 + amp * 0.2,
@@ -1123,7 +1294,7 @@ function updateVisuals(dt) {
     sHeight.textContent = Math.max(0, p.y - CFG.bodyHalf).toFixed(1) + ' m';
     sRope.textContent = state.attached ? state.ropeLen.toFixed(1) + ' m' : '—';
     sTarget.textContent = state.attached ? 'ATTACHED'
-      : state.target && state.target.valid ? 'READY' : 'AIM AT BUILDING';
+      : state.target && state.target.valid ? `READY · ${state.target.side}` : 'AIM AT SIDE BUILDING';
   }
 }
 
