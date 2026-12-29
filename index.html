@@ -176,7 +176,7 @@
     </div>
 
     <button id="playBtn">PLAY</button>
-    <p class="how">Drag to look. Press SWING to auto-hop and attach to a side building; press again to release. Hold Shift to sprint.</p>
+    <p class="how">Drag to look. Press SWING to auto-hop and attach to a building ahead; press again to release. Hold Shift to sprint.</p>
   </div>
 </div>
 
@@ -228,15 +228,21 @@ const CFG = {
   groundAccel: 14,      // how snappy ground movement is
   airAccel: 6,          // air control acceleration (keeps momentum)
   jumpSpeed: 12,
-  webAutoJumpHeight: 1.35, // small automatic hop when web is fired from the ground
+  webAutoJumpHeight: 4.5, // small automatic hop when web is fired from the ground
   swingLaunchSpeed: 15, // minimum tangential speed when a web attaches
   swingAccel: 22,       // tangential input while on the rope
   webSwingKick: 8.5,    // extra tangential impulse when a web attaches
-  anchorWallOffset: 2.6, // keep the physics pivot outside the wall so the arc clears the façade
+  anchorWallOffset: 2.6, // (legacy) pivot offset from a façade; no longer used for the sky anchor
+  skyAnchorHeight: 26,  // web attaches this far ABOVE the hero, in the sky, not on the façade
+  skyAnchorReach: 9,    // how far the sky anchor sits horizontally toward the target building
+  swingApexAngle: 60,   // target swing angle from vertical (deg); energy assist reaches it
+  energyGain: 6,        // how fast the energy assist tops up speed (per second)
+  clingSlide: 1.8,      // wall cling: max slide speed down a façade (m/s)
+  wallJumpPush: 9,      // wall jump: horizontal push away from the façade (m/s)
   pumpImpulse: 7,       // "Swing" with no target = pump momentum
   airDrag: 0.012,       // very light drag so swings don't decay quickly
   maxSpeed: 62,
-  webRange: 75,         // max web length (m)
+  webRange: 110,        // max web length (m); tall roof edges need more reach
   webMin: 3,            // targets closer than this are ignored
   ropeMin: 2.5,
   ropeMax: 80,
@@ -525,17 +531,46 @@ function resolveWalls() {
       const push = (r - d) / d;
       p.x += dx * push; p.z += dz * push;
       const nx = dx / d, nz = dz / d;
+      touchingWall = true; wallN.set(nx, 0, nz);
       const vn = v.x * nx + v.z * nz;
       if (vn < 0) { v.x -= nx * vn; v.z -= nz * vn; }
     } else {                                            // inside footprint: minimal-axis escape
       const left = p.x - c.minX + r, right = c.maxX - p.x + r;
       const back = p.z - c.minZ + r, front = c.maxZ - p.z + r;
       const m = Math.min(left, right, back, front);
-      if (m === left)       { p.x = c.minX - r; if (v.x > 0) v.x = 0; }
-      else if (m === right) { p.x = c.maxX + r; if (v.x < 0) v.x = 0; }
-      else if (m === back)  { p.z = c.minZ - r; if (v.z > 0) v.z = 0; }
-      else                  { p.z = c.maxZ + r; if (v.z < 0) v.z = 0; }
+      touchingWall = true;
+      if (m === left)       { p.x = c.minX - r; wallN.set(-1, 0, 0); if (v.x > 0) v.x = 0; }
+      else if (m === right) { p.x = c.maxX + r; wallN.set(1, 0, 0);  if (v.x < 0) v.x = 0; }
+      else if (m === back)  { p.z = c.minZ - r; wallN.set(0, 0, -1); if (v.z > 0) v.z = 0; }
+      else                  { p.z = c.maxZ + r; wallN.set(0, 0, 1);  if (v.z < 0) v.z = 0; }
     }
+  }
+}
+
+const _toHit = new THREE.Vector3(), _rad = new THREE.Vector3(), _tan = new THREE.Vector3();
+const wallN = new THREE.Vector3();   // outward normal of the façade touched this frame
+let touchingWall = false;            // any façade contact during this frame's substeps
+
+// Keeps the swing tall. If the hero is slower than the speed needed to climb to
+// the apex angle from the current height, tangential speed is topped up. This is
+// what makes the pendulum rise instead of just dropping back down.
+function applyEnergyAssist(h) {
+  const p = state.pos, a = state.anchor;
+  const apexY = a.y - state.ropeLen * Math.cos(CFG.swingApexAngle * Math.PI / 180);
+  const needSq = 2 * CFG.gravity * (apexY - p.y);
+  if (needSq <= 0) return;                        // already at or above the apex height
+  const need = Math.sqrt(needSq);
+
+  _rad.subVectors(p, a).normalize();
+  const v = state.vel;
+  _tan.copy(v).addScaledVector(_rad, -v.dot(_rad)); // tangential velocity only
+  let speed = _tan.length();
+  if (speed > 0.5) _tan.divideScalar(speed);
+  else { _tan.copy(state.swingForward); speed = 0; }
+
+  if (need > speed) {
+    const boost = (need - speed) * Math.min(1, CFG.energyGain * h);
+    v.addScaledVector(_tan, boost);
   }
 }
 
@@ -598,6 +633,7 @@ function physicsStep(h, input) {
       }
       tmpC.addScaledVector(tmpA, -tmpC.dot(tmpA));
       v.addScaledVector(tmpC, CFG.swingAccel * (state.sprinting ? 1.18 : 1) * h);
+      applyEnergyAssist(h);
 
       // Keep accumulated velocity purely tangential and planar.
       if (hasPlane) {
@@ -608,6 +644,7 @@ function physicsStep(h, input) {
     v.multiplyScalar(Math.exp(-CFG.airDrag * h));
   } else {
     v.y -= CFG.gravity * h;
+    if (state.clinging) v.y = Math.max(v.y, -CFG.clingSlide);
     if (!state.grounded) {
       const airControl = CFG.airAccel * (state.sprinting ? 1.2 : 1);
       v.x += input.x * airControl * h;
@@ -664,8 +701,12 @@ function update(dt) {
     state.vel.z += (input.z * moveSpeed - state.vel.z) * k;
   }
 
+  touchingWall = false;
   const h = dt / CFG.substeps;
   for (let i = 0; i < CFG.substeps; i++) physicsStep(h, input);
+  // Wall cling: airborne, touching a façade, and pushing into it
+  state.clinging = touchingWall && !state.grounded && !state.attached
+    && input.dot(wallN) < -0.3;
 
   if (state.pos.y < -40) resetPlayer();                 // safety respawn
 }
@@ -687,7 +728,9 @@ function attach(pt, wallNormal) {
   // Important: the visible web still touches the wall, but the physics pivot
   // sits just outside it. This prevents collision correction from repeatedly
   // shoving the player toward the wall while the rope pulls back to its sphere.
-  state.anchor.copy(pt).addScaledVector(state.anchorNormal, CFG.anchorWallOffset);
+  // The pivot is the roof-edge point itself, so the pendulum hangs from the building top.
+  state.anchor.copy(pt);
+  state.anchorVisual.copy(pt);
   state.ropeLen = clamp(state.pos.distanceTo(state.anchor), CFG.ropeMin, CFG.ropeMax);
   state.ropeLocked = true;
   state.webT = 0;
@@ -806,6 +849,17 @@ function doJump() {
     return;
   }
 
+  if (state.clinging) {                               // wall jump: push off the façade
+    state.vel.x = wallN.x * CFG.wallJumpPush;
+    state.vel.z = wallN.z * CFG.wallJumpPush;
+    state.vel.y = CFG.jumpSpeed * 0.9;
+    state.pos.addScaledVector(wallN, 0.25);
+    state.clinging = false;
+    state.airJumpsRemaining = 1;
+    state.graceT = 0.12;
+    return;
+  }
+
   if (state.grounded) {
     state.vel.y = CFG.jumpSpeed;
     state.grounded = false;
@@ -836,7 +890,7 @@ let shot = null;                         // miss animation {t, to}
 
 function updateTarget() {
   // The character keeps travelling forward, but webs are deliberately fired
-  // diagonally to the left/right. This avoids the old straight-ahead shot and
+  // forward-and-up, so the swing plane stays vertical along the travel direction. This avoids the old straight-ahead shot and
   // makes the rope attach to a side façade for a usable swing arc.
   webOrigin.copy(state.pos).add(tmpF.set(0, 0.6, 0));
   state.target = null;
@@ -851,7 +905,11 @@ function updateTarget() {
 
   // Rays are swept across both side sectors, never straight ahead. Several
   // angles help find a building even when the street grid is offset.
-  const sideAngles = [42, 55, 68];
+  // Forward-and-up fan: an anchor ahead of the hero puts the rope in a vertical
+  // plane along the direction of travel, so the swing arcs forward (Spider-Man
+  // style). Side anchors (42-68°) made the plane horizontal, which caused the
+  // left/right orbit.
+  const sideAngles = [8, 18, 28, 38];
   let best = null;
   let bestScore = Infinity;
   let fallbackSet = false;
@@ -861,7 +919,7 @@ function updateTarget() {
       const a = angleDeg * Math.PI / 180;
       targetRayDir.copy(targetForward).multiplyScalar(Math.cos(a))
         .addScaledVector(targetRight, side * Math.sin(a));
-      targetRayDir.y = 0.035;
+      targetRayDir.y = 0.4;                 // aim up-and-forward so the rope sits above the hero
       targetRayDir.normalize();
 
       raycaster.set(webOrigin, targetRayDir);
@@ -889,12 +947,14 @@ function updateTarget() {
         : new THREE.Vector3().subVectors(webOrigin, pt).setY(0).normalize();
       if (hitNormal.lengthSq() < 1e-5) hitNormal.set(0, 0, 1);
 
+      // Only buildings whose roof is clearly above the hero can anchor a pendulum.
+      if (collider && collider.top < state.pos.y + 8) continue;
+
       if (collider && hit.face && Math.abs(hit.face.normal.y) < 0.5) {
-        // Raise the anchor on the same vertical wall, not in front of it.
-        // This gives the player a longer rope and prevents low, near-ground webs.
-        const safeRoofY = Math.max(1, collider.top - 1.0);
-        const preferredY = state.pos.y + 10;
-        pt.y = Math.min(safeRoofY, Math.max(pt.y, preferredY));
+        // Anchor on the TOP EDGE of the building: the roof line directly above
+        // the hit point, nudged just outside the façade so the web sits on the edge.
+        pt.y = collider.top + 0.6;
+        pt.addScaledVector(hitNormal, 0.8);
       }
 
       const dist = pt.distanceTo(webOrigin);
@@ -903,7 +963,7 @@ function updateTarget() {
 
       // Prefer a useful rope length around 26 m, with a slight preference for
       // the less extreme diagonal rays. Either the left or right side may win.
-      const score = Math.abs(dist - 26) + angleDeg * 0.035;
+      const score = Math.abs(dist - 40) + angleDeg * 0.05;
       if (score < bestScore) {
         bestScore = score;
         best = {
@@ -1022,14 +1082,19 @@ function updateWebVisuals(dt) {
 function camForward() { return new THREE.Vector3(-Math.sin(state.yaw), 0, -Math.cos(state.yaw)); }
 function camRight()   { return new THREE.Vector3(Math.cos(state.yaw), 0, -Math.sin(state.yaw)); }
 
+let camLow = 0;   // 0 = normal chase cam, 1 = low cam looking up at the swing
+
 function updateCamera(dt) {
   const f = camForward();
-  const focus = tmpF.set(state.pos.x, state.pos.y + 0.4, state.pos.z);
-  const dist = 8.5;
+  // Blend to a low, upward-looking camera while swinging so the arc's height reads on screen.
+  camLow += ((state.attached ? 1 : 0) - camLow) * (1 - Math.exp(-3 * dt));
+  const baseY = state.pos.y + 0.4;
+  const focus = tmpF.set(state.pos.x, baseY + 4.0 * camLow, state.pos.z);
+  const dist = 8.5 + 1.5 * camLow;
   const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
   const want = tmpC.set(
     focus.x - f.x * dist * cp,
-    focus.y + 1.2 + dist * sp,
+    baseY + (1.2 - 2.2 * camLow) + dist * sp,
     focus.z - f.z * dist * cp
   );
 
@@ -1287,7 +1352,7 @@ function updateVisuals(dt) {
   hudTimer -= dt;
   if (hudTimer <= 0 && state.running) {
     hudTimer = 0.1;
-    const tag = state.attached ? ['SWINGING', 'swinging'] : state.grounded ? ['GROUNDED', 'grounded'] : ['AIRBORNE', 'airborne'];
+    const tag = state.attached ? ['SWINGING', 'swinging'] : state.clinging ? ['CLINGING', 'airborne'] : state.grounded ? ['GROUNDED', 'grounded'] : ['AIRBORNE', 'airborne'];
     stateTag.textContent = tag[0];
     stateTag.className = 'tag ' + tag[1];
     sSpeed.textContent = (v.length()).toFixed(1) + ' m/s';
