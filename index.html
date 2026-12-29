@@ -234,18 +234,22 @@ const CFG = {
   groundAccel: 14,      // how snappy ground movement is
   airAccel: 9,          // air control acceleration (keeps momentum)
   airSteer: 1.8,        // mid-air steering: how fast momentum turns toward WASD (keeps speed)
-  jumpSpeed: 12,
+  jumpSpeed: 17,        // ground jump: about 4.8 m high (was 2.4 m)
+  airJumpSpeed: 13.9,   // mid-air jump: about 3.2 m high (double the old one)
   webAutoJumpHeight: 4.5, // small automatic hop when web is fired from the ground
   swingLaunchSpeed: 22, // minimum tangential speed when a web attaches
   swingAccel: 22,       // tangential input while on the rope
   webSwingKick: 12,
-  webPullSpeed: 40,    // after firing, the rope shortens this fast and draws the hero to the anchor (m/s)
-  webPullFrac: 0.6,    // the rope is reeled in to this fraction of its starting length    // extra tangential impulse when a web attaches
+  webPullSpeed: 20,    // after firing, the rope shortens this fast and draws the hero to the anchor (m/s)
+  webPullFrac: 0.5,    // the rope is reeled in to this fraction of its starting length    // extra tangential impulse when a web attaches
   anchorWallOffset: 2.6, // (legacy) pivot offset from a façade; no longer used for the sky anchor
   skyAnchorHeight: 26,  // web attaches this far ABOVE the hero, in the sky, not on the façade
   skyAnchorReach: 9,    // how far the sky anchor sits horizontally toward the target building
   swingApexAngle: 38,
-  anchorHeightFrac: 0.4, // web attaches at this fraction of the building's height (0.4 = 40%; try 0.6)
+  anchorHeightFrac: 0.6, // web attaches at 60% of the building's height (any building height)
+  airAnchorMin: 0.25,    // when airborne, the web goes this much higher than the hero (fraction of hero height)
+  airAnchorMax: 0.5,     // ...up to this much (re-rolled every time you fire)
+  airAnchorMinRise: 6,   // and always at least this many metres above the hero
   minSwingRise: 6,      // a swing always climbs at least this many metres (if the anchor allows)   // target swing angle from vertical (deg); energy assist reaches it
   energyGain: 6,        // how fast the energy assist tops up speed (per second)
   clingSlide: 0.8,      // wall cling: slow slide when not climbing (m/s)
@@ -262,7 +266,8 @@ const CFG = {
   ropeMin: 2.5,
   ropeMax: 80,
   bodyHalf: 0.95,       // distance from body centre (hips) to feet
-  bodyRadius: 0.42,     // horizontal collision radius
+  bodyRadius: 0.42,
+  swingClearance: 2.5,  // while swinging, keep this distance from building walls (m)     // horizontal collision radius
   substeps: 4,          // physics substeps per frame for stable rope/collisions
 };
 
@@ -273,7 +278,7 @@ const PALETTES = {
     body: 0xFFFFFF,    // torso, arms, boots, helmet
     suit: 0xD32F2F,    // legs, shoulders, forearms
     joint: 0x1E1E24,   // belt, gloves, knees
-    accent: 0xFF8C00,  // trim, emblem, soles
+    accent: 0xB8C2CC,  // matte-silver panels, emblem, soles
     visor: 0xFFD84D,   // glowing visor
     web: 0xFFFFFF,
   },
@@ -285,6 +290,15 @@ const PALETTES = {
     accent: 0xFF6D00,
     visor: 0xFFE066,
     web: 0xE6FFFF,
+  },
+  navy: {
+    name: 'Navy Stealth',
+    body: 0x1F2B4A,    // matte navy torso and arms
+    suit: 0x16203A,    // matte navy legs and shoulders
+    joint: 0x0B0F1C,   // gloves, belt, knees
+    accent: 0xB8C2CC,  // matte-silver geometric panels
+    visor: 0x7FE9FF,   // clean tactical visor
+    web: 0xDDE6F5,
   },
 };
 
@@ -329,6 +343,9 @@ const rand = mulberry32(2026);
 const BLOCK = 44;   // block pitch (centre to centre)
 const HALF = 15;    // half-size of a block footprint → 14 m streets between blocks
 const GRID = 8;     // blocks from -GRID..GRID (bigger city)
+const MAP_EXT = GRID * BLOCK + HALF;   // half-size of the city in metres (defined before first use)
+const SHORE = MAP_EXT + 10;            // land ends here; beyond it is water
+let shoreCool = 0;                    // stops repeated splash sounds
 
 const colliders = [];      // {minX,maxX,minZ,maxZ,top}
 const buildingMeshes = []; // used for web raycasting
@@ -380,18 +397,345 @@ function addBuilding(x, z, w, h, d) {
   colliders.push({ minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2, top: h });
 }
 
+// Facade details (visual only): cornices, balconies with railings, chhajja sun-shades.
+// They are NOT in buildingMeshes or colliders, so they never block the hero.
+const decor = { cornice: [], slab: [], rail: [], chhajja: [] };
+function addDecor(x, z, w, h, d) {
+  decor.cornice.push({ x, y: h - 0.4, z, sx: w + 1.2, sy: 0.8, sz: d + 1.2 });
+}
+
+// Straight grid: every block (except the park) gets one building of the same footprint, centred.
 for (let i = -GRID; i <= GRID; i++) {
   for (let j = -GRID; j <= GRID; j++) {
-    if (rand() < 0.12) continue;                  // occasional open plaza
+    if (Math.abs(i) <= 1 && Math.abs(j) <= 1) continue;   // central park (no buildings)
     const cx = i * BLOCK, cz = j * BLOCK;
-    const w = 9 + rand() * 11, d = 9 + rand() * 11;
-    const h = 25 + Math.pow(rand(), 1.4) * 150;          // random heights: many low/mid, a few tall
-    const ox = (rand() * 2 - 1) * (HALF - w / 2);
-    const oz = (rand() * 2 - 1) * (HALF - d / 2);
-    addBuilding(cx + ox, cz + oz, w, h, d);
+    const w = 22, d = 22;                                  // same footprint everywhere: a straight grid
+    const h = 25 + Math.pow(rand(), 1.4) * 150;            // random heights: many low/mid, a few tall
+    addBuilding(cx, cz, w, h, d);
+    addDecor(cx, cz, w, h, d);
   }
 }
-const SPAWN = new THREE.Vector3(22, CFG.bodyHalf, 22); // street intersection, clear of buildings
+const SPAWN = new THREE.Vector3(66, CFG.bodyHalf, 66); // street crossing just outside the park
+
+/* ---------- Environment: roads, central park with pond, trees, lamp posts, people, vehicles ---------- */
+const PARK_EXT = BLOCK + HALF;     // the centre 3x3 blocks are the park (59 m half-size)
+const POND_R = 16;
+const ROAD_W = 14;
+const envMats = {
+  road: new THREE.MeshLambertMaterial({ color: 0x2b303a }),
+  grass: new THREE.MeshLambertMaterial({ color: 0x3f7d3a }),
+  path: new THREE.MeshLambertMaterial({ color: 0xc9b98a }),
+  water: new THREE.MeshLambertMaterial({ color: 0x2f7fb8, emissive: 0x0b2a40 }),
+  trunk: new THREE.MeshLambertMaterial({ color: 0x6b4a2b }),
+  leaf: new THREE.MeshLambertMaterial({ color: 0x2f7a32 }),
+  pole: new THREE.MeshLambertMaterial({ color: 0x3a3f4a }),
+  lamp: new THREE.MeshBasicMaterial({ color: 0xffe9a8 }),
+};
+
+function addFlat(w, h, mat, x, z, y) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+  m.rotation.x = -Math.PI / 2;
+  m.position.set(x, y, z);
+  scene.add(m);
+  return m;
+}
+
+// Roads: a north-south and an east-west road through the centre of every street gap
+const roadCenters = [];
+for (let k = -GRID; k < GRID; k++) roadCenters.push((k + 0.5) * BLOCK);
+for (const c of roadCenters) {
+  addFlat(ROAD_W, 2 * MAP_EXT, envMats.road, c, 0, 0.02);
+  addFlat(2 * MAP_EXT, ROAD_W, envMats.road, 0, c, 0.022);
+}
+
+// Park: grass, two crossing paths, and a pond in the middle
+addFlat(2 * PARK_EXT, 2 * PARK_EXT, envMats.grass, 0, 0, 0.05);
+addFlat(2 * PARK_EXT - 12, 4, envMats.path, 0, 0, 0.07);
+addFlat(4, 2 * PARK_EXT - 12, envMats.path, 0, 0, 0.07);
+const pondGeo = new THREE.CircleGeometry(POND_R, 40);
+pondGeo.rotateX(-Math.PI / 2);
+const pond = new THREE.Mesh(pondGeo, envMats.water);
+pond.position.y = 0.09;
+scene.add(pond);
+
+// Water beyond the shore: four slabs around the land
+const waterSlabs = [
+  [0, SHORE + 300, 1400, 600], [0, -(SHORE + 300), 1400, 600],
+  [SHORE + 300, 0, 600, 2 * SHORE], [-(SHORE + 300), 0, 600, 2 * SHORE],
+];
+for (const [x, z, w, h] of waterSlabs) addFlat(w, h, envMats.water, x, z, 0.04);
+
+// Splash ring shown where the hero hits the water
+const splashRing = new THREE.Mesh(new THREE.RingGeometry(0.6, 0.9, 28),
+  new THREE.MeshBasicMaterial({ color: 0xcfefff, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false }));
+splashRing.rotation.x = -Math.PI / 2;
+splashRing.visible = false;
+scene.add(splashRing);
+let splashT = -1;
+function splashAt(x, z) {
+  splashRing.position.set(x, 0.3, z);
+  splashRing.visible = true;
+  splashT = 0;
+  if (actx) sfx.splash();
+}
+function updateSplash(dt) {
+  if (splashT < 0) return;
+  splashT += dt;
+  const k = splashT / 0.7;
+  if (k >= 1) { splashRing.visible = false; splashT = -1; return; }
+  splashRing.scale.setScalar(1 + k * 4);
+  splashRing.material.opacity = 0.9 * (1 - k);
+}
+
+// Instanced props: many trees and lamp posts with few draw calls
+const _m4 = new THREE.Matrix4(), _q4 = new THREE.Quaternion(), _p3 = new THREE.Vector3(), _s3 = new THREE.Vector3(), _e3 = new THREE.Euler();
+function instanced(geo, mat, list) {
+  const im = new THREE.InstancedMesh(geo, mat, list.length);
+  list.forEach((it, i) => {
+    _p3.set(it.x, it.y || 0, it.z);
+    _s3.setScalar(it.s || 1);
+    _q4.setFromEuler(_e3.set(0, it.r || 0, 0));
+    im.setMatrixAt(i, _m4.compose(_p3, _q4, _s3));
+  });
+  im.instanceMatrix.needsUpdate = true;
+  scene.add(im);
+  return im;
+}
+
+const treeSpots = [];
+const trng = mulberry32(777);
+for (let guard = 0; treeSpots.length < 200 && guard < 5000; guard++) {
+  const x = (trng() * 2 - 1) * (PARK_EXT - 3), z = (trng() * 2 - 1) * (PARK_EXT - 3);
+  if (Math.hypot(x, z) < POND_R + 3) continue;          // keep the pond clear
+  if (Math.abs(x) < 4 || Math.abs(z) < 4) continue;     // keep the paths clear
+  treeSpots.push({ x, z, s: 0.8 + trng() * 0.6, r: trng() * Math.PI * 2 });
+}
+const trunkGeo = new THREE.CylinderGeometry(0.3, 0.42, 3, 6); trunkGeo.translate(0, 1.5, 0);
+const crownGeo = new THREE.ConeGeometry(2.6, 5.5, 8);         crownGeo.translate(0, 5.2, 0);
+instanced(trunkGeo, envMats.trunk, treeSpots);
+instanced(crownGeo, envMats.leaf, treeSpots);
+
+// Lamp posts on both sides of every road, outside the park
+const poleSpots = [];
+for (const c of roadCenters) {
+  for (let z = -MAP_EXT + 10; z < MAP_EXT; z += 66) {
+    for (const side of [-1, 1]) {
+      const x = c + side * 6.5;
+      if (!(Math.abs(x) < PARK_EXT && Math.abs(z) < PARK_EXT)) poleSpots.push({ x, z });
+    }
+  }
+  for (let x = -MAP_EXT + 10; x < MAP_EXT; x += 66) {
+    for (const side of [-1, 1]) {
+      const z = c + side * 6.5;
+      if (!(Math.abs(x) < PARK_EXT && Math.abs(z) < PARK_EXT)) poleSpots.push({ x, z });
+    }
+  }
+}
+const poleGeo = new THREE.CylinderGeometry(0.12, 0.12, 6, 6); poleGeo.translate(0, 3, 0);
+const lampGeo = new THREE.SphereGeometry(0.35, 8, 6);        lampGeo.translate(0, 6.2, 0);
+instanced(poleGeo, envMats.pole, poleSpots);
+instanced(lampGeo, envMats.lamp, poleSpots);
+
+// The loop the vehicles and people use: around the park, on the streets
+const LOOP = [[66, 66], [-66, 66], [-66, -66], [66, -66]];
+const LOOP_SIDE = 132;
+const LOOP_LEN = LOOP_SIDE * 4;
+const _loopPose = { x: 0, z: 0, yaw: 0 };
+function loopAt(s, lane) {
+  s = ((s % LOOP_LEN) + LOOP_LEN) % LOOP_LEN;
+  const seg = Math.floor(s / LOOP_SIDE), t = (s - seg * LOOP_SIDE) / LOOP_SIDE;
+  const a = LOOP[seg], b = LOOP[(seg + 1) % 4];
+  const dx = b[0] - a[0], dz = b[1] - a[1], L = Math.hypot(dx, dz);
+  const ux = dx / L, uz = dz / L;
+  _loopPose.x = a[0] + dx * t + uz * lane;
+  _loopPose.z = a[1] + dz * t - ux * lane;
+  _loopPose.yaw = Math.atan2(ux, uz);
+  return _loopPose;
+}
+
+// Simple AI-style person built from boxes, with swinging arms and legs
+function buildPerson(shirt, pants) {
+  const g = new THREE.Group();
+  const box = new THREE.BoxGeometry(1, 1, 1);
+  const mk = c => new THREE.MeshLambertMaterial({ color: c });
+  const mShirt = mk(shirt), mPants = mk(pants), mSkin = mk(0xe0b08a), mHair = mk(0x2a1d14);
+  const put = (parent, mat, x, y, z, sx, sy, sz) => {
+    const m = new THREE.Mesh(box, mat);
+    m.position.set(x, y, z); m.scale.set(sx, sy, sz);
+    parent.add(m);
+    return m;
+  };
+  put(g, mShirt, 0, 1.25, 0, 0.5, 0.7, 0.28);     // torso
+  put(g, mSkin, 0, 1.8, 0, 0.26, 0.26, 0.26);     // head
+  put(g, mHair, 0, 1.93, 0, 0.28, 0.1, 0.28);     // hair
+  const legs = [], arms = [];
+  for (const s of [-1, 1]) {
+    const hip = new THREE.Group(); hip.position.set(s * 0.13, 0.9, 0); g.add(hip);
+    put(hip, mPants, 0, -0.43, 0, 0.18, 0.85, 0.2);
+    legs.push(hip);
+    const sh = new THREE.Group(); sh.position.set(s * 0.33, 1.5, 0); g.add(sh);
+    put(sh, mShirt, 0, -0.3, 0, 0.14, 0.6, 0.14);
+    arms.push(sh);
+  }
+  return { g, legL: legs[0], legR: legs[1], armL: arms[0], armR: arms[1] };
+}
+
+// Simple vehicles: taxi, police car, fire truck, tempo (three-wheeler)
+function buildVehicle(kind) {
+  const g = new THREE.Group();
+  const box = new THREE.BoxGeometry(1, 1, 1);
+  const wheelGeo = new THREE.CylinderGeometry(0.5, 0.5, 1, 10); wheelGeo.rotateZ(Math.PI / 2);
+  const dark = new THREE.MeshLambertMaterial({ color: 0x1b1d22 });
+  const glass = new THREE.MeshLambertMaterial({ color: 0x8fb8d8 });
+  const add = (mat, x, y, z, sx, sy, sz) => {
+    const m = new THREE.Mesh(box, mat);
+    m.position.set(x, y, z); m.scale.set(sx, sy, sz);
+    g.add(m);
+    return m;
+  };
+  const red = new THREE.MeshBasicMaterial({ color: 0xff3b3b }), blue = new THREE.MeshBasicMaterial({ color: 0x3b7bff });
+  const spec = {
+    taxi:   { body: 0xffc400, L: 4.2, W: 2.0 },
+    police: { body: 0xf2f4f8, L: 4.4, W: 2.0 },
+    fire:   { body: 0xc62828, L: 7.0, W: 2.6 },
+    tempo:  { body: 0x7ad143, L: 2.6, W: 1.5 },
+  }[kind];
+  const bodyMat = new THREE.MeshLambertMaterial({ color: spec.body });
+  const L = spec.L, W = spec.W;
+  if (kind === 'fire') {
+    add(bodyMat, 0, 1.4, 0, W, 2.4, L);
+    add(bodyMat, 0, 1.6, L / 2 - 1.2, W, 2.9, 2.2);
+    add(glass, 0, 2.4, L / 2 - 0.1, W * 0.9, 0.7, 0.1);
+    add(new THREE.MeshLambertMaterial({ color: 0xffffff }), 0, 2.7, -0.5, W + 0.05, 0.2, 2.6);
+    add(red, 0, 3.1, 0, 0.6, 0.3, 0.6);
+  } else if (kind === 'tempo') {
+    add(bodyMat, 0, 0.9, 0, W, 1.0, L);
+    add(glass, 0, 1.4, 0.2, W * 0.85, 0.5, 0.1);
+  } else {
+    add(bodyMat, 0, 0.8, 0, W, 0.9, L);
+    add(bodyMat, 0, 1.55, -0.2, W * 0.85, 0.7, L * 0.5);
+    add(glass, 0, 1.6, L * 0.25 - 0.1, W * 0.8, 0.5, 0.1);
+  }
+  if (kind === 'taxi') add(new THREE.MeshBasicMaterial({ color: 0x111111 }), 0, 2.0, -0.2, 0.6, 0.25, 0.5);
+  if (kind === 'police') { add(red, -0.3, 2.0, -0.2, 0.4, 0.2, 0.4); add(blue, 0.3, 2.0, -0.2, 0.4, 0.2, 0.4); }
+  const wheelZ = kind === 'fire' ? [-2.4, 2.4] : [-L * 0.32, L * 0.32];
+  for (const z of wheelZ) for (const x of [-W / 2, W / 2]) {
+    const w = new THREE.Mesh(wheelGeo, dark); w.position.set(x, 0.5, z); g.add(w);
+  }
+  return g;
+}
+
+// Traffic: four vehicles and four walking people, all moving around the park loop
+const traffic = [];
+const vehicleSetup = [
+  { kind: 'taxi',   s: 0.00, speed: 12, lane: 2.6 },
+  { kind: 'police', s: 0.40, speed: 15, lane: 2.6 },
+  { kind: 'fire',   s: 0.70, speed: 13, lane: 2.6 },
+  { kind: 'tempo',  s: 0.15, speed: 8,  lane: 2.6 },
+];
+for (const v of vehicleSetup) {
+  const obj = buildVehicle(v.kind);
+  scene.add(obj);
+  traffic.push({ obj, s: v.s * LOOP_LEN, speed: v.speed, lane: v.lane, person: false });
+}
+const peopleSetup = [
+  { shirt: 0xff8c00, pants: 0x1e1e24, s: 0.05, speed: 1.8 },
+  { shirt: 0x2e86de, pants: 0x34495e, s: 0.30, speed: 2.2 },
+  { shirt: 0x8e44ad, pants: 0x5d4037, s: 0.55, speed: 2.0 },
+  { shirt: 0xf1c40f, pants: 0x222222, s: 0.80, speed: 1.6 },
+];
+for (const pp of peopleSetup) {
+  const pe = buildPerson(pp.shirt, pp.pants);
+  scene.add(pe.g);
+  traffic.push({ obj: pe.g, s: pp.s * LOOP_LEN, speed: pp.speed, lane: 5.5, person: true,
+                 phase: 0, legL: pe.legL, legR: pe.legR, armL: pe.armL, armR: pe.armR });
+}
+
+function updateEnvironment(dt) {
+  for (const t of traffic) {
+    t.s += t.speed * dt;
+    const pose = loopAt(t.s, t.lane);
+    t.obj.position.set(pose.x, 0, pose.z);
+    t.obj.rotation.y = pose.yaw;
+    if (t.person) {                                  // walking swing for legs and arms
+      t.phase += t.speed * dt * 2.6;
+      const sw = Math.sin(t.phase);
+      t.legR.rotation.x = sw * 0.6;  t.legL.rotation.x = -sw * 0.6;
+      t.armR.rotation.x = -sw * 0.4; t.armL.rotation.x = sw * 0.4;
+    }
+  }
+}
+
+/* ---------- Audio: synthesised with Web Audio (no files). Starts on Play. ---------- */
+let actx = null, masterG = null, noiseBuf = null, windG = null, windF = null, wasClinging = false;
+function initAudio() {
+  if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  actx = new AC();
+  masterG = actx.createGain(); masterG.gain.value = 0.7; masterG.connect(actx.destination);
+  noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);   // 1 s of white noise
+  const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  // Wind: a looping filtered-noise bed whose loudness follows swing speed
+  const windSrc = actx.createBufferSource();
+  windSrc.buffer = noiseBuf; windSrc.loop = true;
+  windF = actx.createBiquadFilter(); windF.type = 'bandpass'; windF.frequency.value = 500; windF.Q.value = 0.8;
+  windG = actx.createGain(); windG.gain.value = 0;
+  windSrc.connect(windF); windF.connect(windG); windG.connect(masterG);
+  windSrc.start();
+}
+function sNoise(t0, dur, f0, f1, type, vol, q) {
+  const src = actx.createBufferSource(); src.buffer = noiseBuf;
+  const f = actx.createBiquadFilter(); f.type = type; f.Q.value = q;
+  f.frequency.setValueAtTime(f0, t0); f.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  src.connect(f); f.connect(g); g.connect(masterG);
+  src.start(t0, Math.random() * 0.4, dur + 0.05);
+}
+function sTone(t0, dur, f0, f1, type, vol) {
+  const o = actx.createOscillator(); o.type = type;
+  o.frequency.setValueAtTime(f0, t0); o.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g); g.connect(masterG); o.start(t0); o.stop(t0 + dur + 0.05);
+}
+const sfx = {
+  // web launch: a fast rising "zip" of filtered noise plus a thin sawtooth sweep
+  zip() { if (!actx) return; const t = actx.currentTime; sNoise(t, 0.25, 900, 5200, 'bandpass', 0.45, 4); sTone(t, 0.2, 700, 2600, 'sawtooth', 0.035); },
+  // landing: a low falling thump, louder with harder impacts
+  thud(k) { if (!actx) return; const t = actx.currentTime, s = Math.min(1, k); sTone(t, 0.3, 120 - 40 * s, 38, 'sine', 0.7 * s); sNoise(t, 0.15, 500, 110, 'lowpass', 0.35 * s, 0.7); },
+  // wall stick: a short suction "pop" followed by a soft low thump
+  stick() { if (!actx) return; const t = actx.currentTime; sNoise(t, 0.12, 1400, 260, 'bandpass', 0.35, 2.5); sTone(t, 0.14, 200, 70, 'sine', 0.3); },
+  // water hit: a broad, falling splash of filtered noise
+  splash() { if (!actx) return; const t = actx.currentTime; sNoise(t, 0.6, 3200, 300, 'bandpass', 0.5, 1); },
+};
+function updateWind(dt) {
+  if (!actx || !windG) return;
+  const sp = state.vel.length();
+  const want = state.attached ? Math.min(0.32, Math.max(0, (sp - 10) / 50)) : 0;
+  windG.gain.setTargetAtTime(want, actx.currentTime, 0.15);
+  windF.frequency.setTargetAtTime(400 + sp * 20, actx.currentTime, 0.2);
+}
+
+// Render the facade details as instanced boxes (few draw calls)
+const unitBox = new THREE.BoxGeometry(1, 1, 1);
+function instancedBoxes(list, mat) {
+  if (!list.length) return;
+  const im = new THREE.InstancedMesh(unitBox, mat, list.length);
+  list.forEach((it, i) => {
+    _p3.set(it.x, it.y, it.z);
+    _s3.set(it.sx, it.sy, it.sz);
+    _q4.setFromEuler(_e3.set(0, it.r || 0, 0));
+    im.setMatrixAt(i, _m4.compose(_p3, _q4, _s3));
+  });
+  im.instanceMatrix.needsUpdate = true;
+  scene.add(im);
+}
+instancedBoxes(decor.cornice, new THREE.MeshLambertMaterial({ color: 0xe8dcc4 }));
 
 /* ---------- 4. Character rig ---------- */
 // Built from primitives only: a rig group at the feet, with an 'upper' group
@@ -399,100 +743,255 @@ const SPAWN = new THREE.Vector3(22, CFG.bodyHalf, 22); // street intersection, c
 let rig = null;
 const parts = {};   // rotation targets: armR/armL, elbR/elbL, legR/legL, kneeR/kneeL, upper
 
+/* ---------- Character: skinned mesh with anatomy, joint weights and muscle bulges ---------- */
+// Skeleton in rig space (feet at y = 0). 'seg' is the bone's bind segment, used for skin weights.
+const BONE_DEFS = [
+  { name: 'root',  parent: null,    pos: [0, 0.95, 0],     seg: [[0, 0.8, 0],     [0, 1.0, 0]] },
+  { name: 'hipR',  parent: 'root',  pos: [-0.14, 0.95, 0], seg: [[-0.14, 0.95, 0], [-0.14, 0.53, 0]] },
+  { name: 'kneeR', parent: 'hipR',  pos: [-0.14, 0.53, 0], seg: [[-0.14, 0.53, 0], [-0.14, 0.14, 0]] },
+  { name: 'hipL',  parent: 'root',  pos: [0.14, 0.95, 0],  seg: [[0.14, 0.95, 0], [0.14, 0.53, 0]] },
+  { name: 'kneeL', parent: 'hipL',  pos: [0.14, 0.53, 0],  seg: [[0.14, 0.53, 0], [0.14, 0.14, 0]] },
+  { name: 'spine', parent: 'root',  pos: [0, 0.95, 0],     seg: [[0, 0.95, 0], [0, 1.62, 0]] },
+  { name: 'armR',  parent: 'spine', pos: [-0.37, 1.57, 0], seg: [[-0.37, 1.57, 0], [-0.37, 1.23, 0]] },
+  { name: 'elbR',  parent: 'armR',  pos: [-0.37, 1.23, 0], seg: [[-0.37, 1.23, 0], [-0.37, 0.91, 0]] },
+  { name: 'armL',  parent: 'spine', pos: [0.37, 1.57, 0],  seg: [[0.37, 1.57, 0], [0.37, 1.23, 0]] },
+  { name: 'elbL',  parent: 'armL',  pos: [0.37, 1.23, 0],  seg: [[0.37, 1.23, 0], [0.37, 0.91, 0]] },
+  { name: 'head',  parent: 'spine', pos: [0, 1.62, 0],     seg: [[0, 1.62, 0], [0, 1.9, 0]] },
+];
+const boneBind = name => BONE_DEFS.find(d => d.name === name).pos;
+
+// Distance from a point to a bone segment (used for smooth skin weights)
+function segDist(px, py, pz, a, b) {
+  const vx = b[0] - a[0], vy = b[1] - a[1], vz = b[2] - a[2];
+  const wx = px - a[0], wy = py - a[1], wz = pz - a[2];
+  const L2 = vx * vx + vy * vy + vz * vz;
+  const t = Math.max(0, Math.min(1, L2 > 0 ? (wx * vx + wy * vy + wz * vz) / L2 : 0));
+  const dx = wx - vx * t, dy = wy - vy * t, dz = wz - vz * t;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// Muscle bulge: a soft swelling centred at t = mu on the front (side = +1) or back (side = -1)
+const bulge = (t, c, mu, sig, amp, side) =>
+  amp * Math.exp(-((t - mu) ** 2) / (2 * sig * sig)) * Math.pow(Math.max(0, side * c), 2);
+
+// Geometry accumulators (body parts are added one after another, grouped by material)
+let gPos = [], gIdx = [], gGroups = [], gCur = 0, gStart = 0;
+function gMat(m) {
+  if (m === gCur) return;
+  if (gIdx.length > gStart) gGroups.push({ start: gStart, count: gIdx.length - gStart, mat: gCur });
+  gStart = gIdx.length; gCur = m;
+}
+function gGrid(base, rings, sides) {
+  for (let i = 0; i < rings; i++) for (let j = 0; j < sides; j++) {
+    const a = base + i * (sides + 1) + j, b2 = a + sides + 1;
+    gIdx.push(a, b2, a + 1, b2, b2 + 1, a + 1);
+  }
+}
+// Tube along A→B. rFn(t, c) gives the radius; c = cos(angle), so c = 1 faces 'front'.
+function gTube(A, B, front, rFn, rings = 12, sides = 14) {
+  const ax = new THREE.Vector3().subVectors(B, A).normalize();
+  const f1 = front.clone().addScaledVector(ax, -front.dot(ax)).normalize();
+  const sd = new THREE.Vector3().crossVectors(ax, f1).normalize();
+  const base = gPos.length / 3;
+  for (let i = 0; i <= rings; i++) {
+    const t = i / rings;
+    const cx = A.x + (B.x - A.x) * t, cy = A.y + (B.y - A.y) * t, cz = A.z + (B.z - A.z) * t;
+    for (let j = 0; j <= sides; j++) {
+      const th = (j / sides) * Math.PI * 2, c = Math.cos(th), sn = Math.sin(th), R = rFn(t, c);
+      gPos.push(cx + (f1.x * c + sd.x * sn) * R, cy + (f1.y * c + sd.y * sn) * R, cz + (f1.z * c + sd.z * sn) * R);
+    }
+  }
+  gGrid(base, rings, sides);
+}
+function gEllipsoid(cx, cy, cz, rx, ry, rz, rings = 8, sides = 12) {
+  const base = gPos.length / 3;
+  for (let i = 0; i <= rings; i++) {
+    const ph = Math.PI * i / rings, sp = Math.sin(ph), cp = Math.cos(ph);
+    for (let j = 0; j <= sides; j++) {
+      const th = 2 * Math.PI * j / sides;
+      gPos.push(cx + rx * sp * Math.cos(th), cy + ry * cp, cz + rz * sp * Math.sin(th));
+    }
+  }
+  gGrid(base, rings, sides);
+}
+// Torso: a loft of ellipses with a waist, broad shoulders, and chest / glute shaping
+const TORSO_KEYS = [
+  { y: 0.82, hw: 0.15, hd: 0.11 }, { y: 0.98, hw: 0.17, hd: 0.12 }, { y: 1.13, hw: 0.14, hd: 0.10 },
+  { y: 1.33, hw: 0.21, hd: 0.125 }, { y: 1.50, hw: 0.25, hd: 0.12 }, { y: 1.62, hw: 0.19, hd: 0.10 },
+  { y: 1.72, hw: 0.10, hd: 0.085 },
+];
+function torsoAt(y) {
+  for (let k = 0; k < TORSO_KEYS.length - 1; k++) {
+    const a = TORSO_KEYS[k], b = TORSO_KEYS[k + 1];
+    if (y <= b.y) {
+      const u = (y - a.y) / (b.y - a.y), sm = u * u * (3 - 2 * u);     // smoothstep between keys
+      return { hw: a.hw + (b.hw - a.hw) * sm, hd: a.hd + (b.hd - a.hd) * sm };
+    }
+  }
+  return TORSO_KEYS[TORSO_KEYS.length - 1];
+}
+function gTorso() {
+  const rings = 16, sides = 18, base = gPos.length / 3;
+  const y0 = TORSO_KEYS[0].y, y1 = TORSO_KEYS[TORSO_KEYS.length - 1].y;
+  for (let i = 0; i <= rings; i++) {
+    const y = y0 + (y1 - y0) * i / rings;
+    const k = torsoAt(y);
+    const pec = 0.03 * Math.exp(-((y - 1.4) ** 2) / (2 * 0.1 * 0.1));    // pectoral muscles
+    const glute = 0.02 * Math.exp(-((y - 0.95) ** 2) / (2 * 0.1 * 0.1)); // back of the hips
+    for (let j = 0; j <= sides; j++) {
+      const th = (j / sides) * Math.PI * 2, c = Math.cos(th), sn = Math.sin(th);
+      const hd = k.hd + (sn > 0 ? pec * sn * sn : glute * sn * sn);
+      gPos.push(c * k.hw, y, sn * hd);
+    }
+  }
+  gGrid(base, rings, sides);
+}
+
+// Body mesh: anatomy-based parts grouped by material
+// 0 body, 1 suit, 2 joint, 3 accent, 4 visor
+function buildBodyGeometry() {
+  gPos = []; gIdx = []; gGroups = []; gCur = 0; gStart = 0;
+  const V = (x, y, z) => new THREE.Vector3(x, y, z);
+  const FRONT = V(0, 0, 1);
+
+  gMat(0); gTorso();
+  gMat(3); gEllipsoid(0, 1.32, 0.12, 0.2, 0.018, 0.02); gEllipsoid(0, 1.46, 0.12, 0.2, 0.018, 0.02);   // silver panel lines
+  gMat(1); gEllipsoid(0, 0.92, 0, 0.2, 0.12, 0.14);                 // pelvis
+  gMat(0); gTube(V(0, 1.6, 0), V(0, 1.78, 0), FRONT, () => 0.06, 4, 10);   // neck
+  gEllipsoid(0, 1.93, 0, 0.13, 0.145, 0.13);                         // head (stylised: larger)
+  gMat(4); gEllipsoid(0, 1.94, 0.1, 0.11, 0.06, 0.04);             // yellow Spider-style lenses
+
+  for (const s of [-1, 1]) {                                         // arms
+    const sx = s * 0.37;
+    gMat(0); gEllipsoid(sx, 1.57, 0, 0.118, 0.112, 0.112);         // deltoid
+    gTube(V(sx, 1.57, 0), V(sx, 1.23, 0), FRONT,
+          (t, c) => 0.082 - 0.008 * t + bulge(t, c, 0.35, 0.12, 0.024, 1) + bulge(t, c, 0.45, 0.12, 0.012, -1));
+    gMat(2); gEllipsoid(sx, 1.23, 0, 0.066, 0.066, 0.066);          // elbow
+    gMat(1); gTube(V(sx, 1.23, 0), V(sx, 0.91, 0), FRONT,
+          (t, c) => 0.058 - 0.01 * t + bulge(t, c, 0.25, 0.12, 0.014, 1));
+    gMat(2); gEllipsoid(sx, 0.84, 0, 0.045, 0.08, 0.035);           // hand
+    gMat(3); gEllipsoid(sx, 0.93, 0.02, 0.05, 0.05, 0.045);         // wrist grapple shooter
+  }
+  for (const s of [-1, 1]) {                                         // legs
+    const sx = s * 0.14;
+    gMat(1); gEllipsoid(sx, 0.95, 0, 0.11, 0.11, 0.11);             // hip
+    gTube(V(sx, 0.95, 0), V(sx, 0.53, 0), FRONT,
+          (t, c) => 0.112 - 0.025 * t + bulge(t, c, 0.3, 0.15, 0.04, 1) + bulge(t, c, 0.5, 0.15, 0.018, -1));
+    gMat(2); gEllipsoid(sx, 0.53, 0, 0.075, 0.07, 0.075);           // knee
+    gMat(1); gTube(V(sx, 0.53, 0), V(sx, 0.14, 0), FRONT,
+          (t, c) => 0.07 - 0.02 * t + bulge(t, c, 0.3, 0.12, 0.03, -1));   // calf
+    gMat(2); gEllipsoid(sx, 0.07, 0.09, 0.07, 0.055, 0.15);         // boot
+    gMat(3); gEllipsoid(sx, 0.03, 0.09, 0.07, 0.02, 0.15);          // sole stripe
+  }
+  // close the last material group
+  if (gIdx.length > gStart) gGroups.push({ start: gStart, count: gIdx.length - gStart, mat: gCur });
+
+  // Skin weights: each vertex is bound to the bones nearest it, with a soft falloff,
+  // so joints blend smoothly instead of splitting.
+  const count = gPos.length / 3;
+  const skinIdx = new Uint16Array(count * 4), skinW = new Float32Array(count * 4);
+  for (let v = 0; v < count; v++) {
+    const x = gPos[v * 3], y = gPos[v * 3 + 1], z = gPos[v * 3 + 2];
+    const cand = BONE_DEFS.map((d, i) => {
+      const dist = segDist(x, y, z, d.seg[0], d.seg[1]);
+      return { i, w: Math.exp(-(dist * dist) / (2 * 0.1 * 0.1)) };
+    }).sort((p, q) => q.w - p.w).slice(0, 4);
+    const sum = cand.reduce((acc, c) => acc + c.w, 0) || 1;
+    for (let k = 0; k < 4; k++) {
+      const c = cand[k] || { i: 0, w: 0 };
+      skinIdx[v * 4 + k] = c.i;
+      skinW[v * 4 + k] = c.w / sum;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(gPos, 3));
+  geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIdx, 4));
+  geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(skinW, 4));
+  geo.setIndex(gIdx);
+  for (const g of gGroups) geo.addGroup(g.start, g.count, g.mat);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// CPU skinning: the body is a plain mesh; each frame its vertices are moved from the
+// bones using the same weights (updateSkin). Used instead of SkinnedMesh, which did not draw.
+let skin = null;
+function updateSkin() {
+  if (!skin || !charMesh) return;
+  const S = skin;
+  rig.updateMatrixWorld(true);
+  for (let b = 0; b < S.bones.length; b++) S.mats[b].multiplyMatrices(S.bones[b].matrixWorld, S.inv[b]);
+  const pos = charMesh.geometry.attributes.position, out = pos.array, n = out.length / 3;
+  for (let i = 0; i < n; i++) {
+    S.v.set(S.bind[i * 3], S.bind[i * 3 + 1], S.bind[i * 3 + 2]);
+    S.o.set(0, 0, 0);
+    for (let k = 0; k < 4; k++) {
+      const w = S.w[i * 4 + k];
+      if (w === 0) continue;
+      S.t.copy(S.v).applyMatrix4(S.mats[S.idx[i * 4 + k]]);
+      S.o.addScaledVector(S.t, w);
+    }
+    out[i * 3] = S.o.x; out[i * 3 + 1] = S.o.y; out[i * 3 + 2] = S.o.z;
+  }
+  pos.needsUpdate = true;
+  charMesh.geometry.computeVertexNormals();
+}
+
+let charMesh = null;
 function buildCharacter(variant) {
   if (rig) scene.remove(rig);
+  if (charMesh) scene.remove(charMesh);
   const P = PALETTES[variant];
 
-  const mBody = new THREE.MeshLambertMaterial({ color: P.body });
-  const mSuit = new THREE.MeshLambertMaterial({ color: P.suit });
-  const mJoint = new THREE.MeshLambertMaterial({ color: P.joint });
-  const mAccent = new THREE.MeshBasicMaterial({ color: P.accent });
-  const mVisor = new THREE.MeshBasicMaterial({ color: P.visor });
-
-  const boxU = new THREE.BoxGeometry(1, 1, 1);
-  const sphU = new THREE.SphereGeometry(1, 14, 10);
-  const cylU = new THREE.CylinderGeometry(1, 1, 1, 12);
-
-  // add mesh to parent with position / scale / rotation arrays
-  const A = (parent, geo, mat, pos, scl, rot) => {
-    const m = new THREE.Mesh(geo, mat);
-    if (pos) m.position.set(pos[0], pos[1], pos[2]);
-    if (scl) m.scale.set(scl[0], scl[1], scl[2]);
-    if (rot) m.rotation.set(rot[0], rot[1], rot[2]);
-    parent.add(m);
-    return m;
-  };
-
+  // Bones live under 'rig' (which moves with the hero). The bind pose is built at the origin.
   rig = new THREE.Group();
-  const upper = new THREE.Group();
-  upper.position.y = CFG.bodyHalf;      // hip height
-  rig.add(upper);
-  parts.upper = upper;
-
-  // Hips, torso, belt
-  A(upper, boxU, mSuit,  [0, -0.04, 0], [0.5, 0.2, 0.3]);
-  A(upper, boxU, mBody,  [0, 0.42, 0],  [0.56, 0.6, 0.34]);
-  A(upper, boxU, mJoint, [0, 0.08, 0],  [0.6, 0.06, 0.37]);
-  A(upper, boxU, mAccent,[-0.285, 0.42, 0], [0.02, 0.5, 0.36]); // side trims
-  A(upper, boxU, mAccent,[ 0.285, 0.42, 0], [0.02, 0.5, 0.36]);
-
-  // V emblem on chest (two angled bars)
-  A(upper, boxU, mAccent, [-0.07, 0.58, 0.178], [0.14, 0.035, 0.02], [0, 0, 0.6]);
-  A(upper, boxU, mAccent, [ 0.07, 0.58, 0.178], [0.14, 0.035, 0.02], [0, 0, -0.6]);
-
-  // Neck, helmet, visor, crest
-  A(upper, cylU, mJoint, [0, 0.78, 0], [0.1, 0.1, 0.1]);
-  A(upper, sphU, mBody, [0, 0.92, 0], [0.19, 0.21, 0.2]);
-  A(upper, boxU, mVisor, [0, 0.92, 0.19], [0.26, 0.09, 0.05]);
-  A(upper, boxU, mSuit, [0, 1.1, -0.02], [0.05, 0.1, 0.3]);
-
-  // Arms: shoulder pivot → elbow pivot → hand
-  for (const s of [-1, 1]) {
-    const side = s < 0 ? 'R' : 'L';
-    A(upper, sphU, mSuit, [s * 0.36, 0.62, 0], [0.13, 0.13, 0.13]); // shoulder pad
-
-    const shoulder = new THREE.Group();
-    shoulder.position.set(s * 0.37, 0.62, 0);
-    upper.add(shoulder);
-    A(shoulder, cylU, mBody, [0, -0.17, 0], [0.075, 0.34, 0.075]);  // upper arm
-
-    const elbow = new THREE.Group();
-    elbow.position.set(0, -0.34, 0);
-    shoulder.add(elbow);
-    A(elbow, sphU, mJoint, [0, 0, 0], [0.08, 0.08, 0.08]);
-    A(elbow, cylU, mSuit, [0, -0.16, 0], [0.068, 0.32, 0.068]);      // forearm
-    A(elbow, sphU, mJoint, [0, -0.34, 0], [0.09, 0.1, 0.09]);        // glove
-
-    parts['arm' + side] = shoulder;
-    parts['elb' + side] = elbow;
-  }
-
-  // Legs: hip pivot (rig-level) → knee → ankle
-  for (const s of [-1, 1]) {
-    const side = s < 0 ? 'R' : 'L';
-    const hip = new THREE.Group();
-    hip.position.set(s * 0.14, CFG.bodyHalf, 0);
-    rig.add(hip);
-    A(hip, cylU, mSuit, [0, -0.21, 0], [0.12, 0.42, 0.12]);          // thigh
-
-    const knee = new THREE.Group();
-    knee.position.set(0, -0.42, 0);
-    hip.add(knee);
-    A(knee, sphU, mJoint, [0, 0, 0], [0.11, 0.11, 0.11]);
-    A(knee, cylU, mBody, [0, -0.195, 0], [0.1, 0.39, 0.1]);          // shin
-
-    const ankle = new THREE.Group();
-    ankle.position.set(0, -0.39, 0);
-    knee.add(ankle);
-    A(ankle, boxU, mBody, [0, -0.07, 0.04], [0.2, 0.14, 0.34]);      // boot
-    A(ankle, boxU, mAccent, [0, -0.12, 0.04], [0.21, 0.03, 0.36]);   // sole stripe
-
-    parts['leg' + side] = hip;
-    parts['knee' + side] = knee;
-  }
-
   scene.add(rig);
-  rig.position.copy(state.pos).setY(state.pos.y - CFG.bodyHalf);
+  const bones = {};
+  for (const d of BONE_DEFS) {
+    const b = new THREE.Bone();
+    b.name = d.name;
+    bones[d.name] = b;
+    if (d.parent) {
+      const pp = boneBind(d.parent);
+      b.position.set(d.pos[0] - pp[0], d.pos[1] - pp[1], d.pos[2] - pp[2]);
+      bones[d.parent].add(b);
+    } else {
+      b.position.set(d.pos[0], d.pos[1], d.pos[2]);
+      rig.add(b);
+    }
+  }
+  rig.updateMatrixWorld(true);
+  const skeleton = new THREE.Skeleton(BONE_DEFS.map(d => bones[d.name]));
+
+  const mats = [
+    new THREE.MeshToonMaterial({ color: P.body, side: THREE.DoubleSide }),
+    new THREE.MeshToonMaterial({ color: P.suit, side: THREE.DoubleSide }),
+    new THREE.MeshToonMaterial({ color: P.joint, side: THREE.DoubleSide }),
+    new THREE.MeshToonMaterial({ color: P.accent, side: THREE.DoubleSide }),
+    new THREE.MeshBasicMaterial({ color: P.visor, side: THREE.DoubleSide }),
+  ];
+  const bodyGeo = buildBodyGeometry();
+  charMesh = new THREE.Mesh(bodyGeo, mats);
+  charMesh.frustumCulled = false;   // vertices are in world space and move every frame
+  skin = {
+    bones: skeleton.bones, inv: skeleton.boneInverses,
+    bind: bodyGeo.attributes.position.array.slice(),
+    idx: bodyGeo.attributes.skinIndex.array, w: bodyGeo.attributes.skinWeight.array,
+    mats: skeleton.bones.map(() => new THREE.Matrix4()),
+    v: new THREE.Vector3(), t: new THREE.Vector3(), o: new THREE.Vector3(),
+  };
+  scene.add(charMesh);
+  updateSkin();
+
+  // Pose system drives the bones through the same names it always used
+  Object.assign(parts, {
+    upper: bones.spine,
+    armR: bones.armR, elbR: bones.elbR,
+    armL: bones.armL, elbL: bones.elbL,
+    legR: bones.hipR, kneeR: bones.kneeR,
+    legL: bones.hipL, kneeL: bones.kneeL,
+  });
 }
 
 /* ---------- 5. Player state & physics ---------- */
@@ -519,6 +1018,8 @@ const state = {
   phase: 0,                      // walk cycle phase
   running: false,
   camInit: false,
+  landT: 0,
+  diveT: 0, diveSpeed: 0, swingVariant: 0, diveAccel: 0,                      // time left in the landing knee-bend (s)
 };
 
 // Scratch vectors (avoid per-frame allocations)
@@ -560,7 +1061,9 @@ function surfaceBelow(x, z, feetOld) {
 
 // Push the body out of building sides (only when feet are below the roof).
 function resolveWalls() {
-  const p = state.pos, v = state.vel, r = CFG.bodyRadius;
+  const p = state.pos, v = state.vel;
+  // While swinging, keep a wider clearance from façades so the hero never clips into a wall.
+  const r = state.attached ? CFG.swingClearance : CFG.bodyRadius;
   const feet = p.y - CFG.bodyHalf;
   for (const c of colliders) {
     if (feet >= c.top - 0.05) continue;                 // at/above roof → not a wall
@@ -655,6 +1158,17 @@ function applyRope() {
   v.addScaledVector(tmpA, -v.dot(tmpA));
 }
 
+// Water is a barrier: the hero hits it, splashes, and bounces back onto land.
+function shoreBounce(p, v) {
+  let hit = false;
+  if (Math.abs(p.x) > SHORE) { const sx = Math.sign(p.x); p.x = sx * SHORE; if (v.x * sx > 0) v.x = -v.x * 0.6; hit = true; }
+  if (Math.abs(p.z) > SHORE) { const sz = Math.sign(p.z); p.z = sz * SHORE; if (v.z * sz > 0) v.z = -v.z * 0.6; hit = true; }
+  if (hit) {
+    v.y = Math.max(v.y, 7);                       // small hop back up out of the water
+    if (shoreCool <= 0) { splashAt(p.x, p.z); shoreCool = 0.4; }
+  }
+}
+
 function physicsStep(h, input) {
   const p = state.pos, v = state.vel;
   const oldFeet = p.y - CFG.bodyHalf;
@@ -692,7 +1206,7 @@ function physicsStep(h, input) {
     }
     v.multiplyScalar(Math.exp(-CFG.airDrag * h));
   } else {
-    v.y -= CFG.gravity * h;
+    v.y -= CFG.gravity * h * (1 + state.diveAccel);
     if (state.clinging) {
       // Wall crawl: W climbs, S drops, other input moves along the façade (Shift runs).
       const up = (keys.KeyW || keys.ArrowUp) ? 1 : (keys.KeyS || keys.ArrowDown) ? -1 : 0;
@@ -729,6 +1243,7 @@ function physicsStep(h, input) {
   p.addScaledVector(v, h);
   if (state.attached) applyRope();
   resolveWalls();
+  shoreBounce(p, v);
   // Re-lock after collision correction so the rope cannot stretch. The saved
   // plane also prevents the correction from creating a circular orbit.
   if (state.attached) applyRope();
@@ -737,6 +1252,7 @@ function physicsStep(h, input) {
   const newFeet = p.y - CFG.bodyHalf;
   const surf = surfaceBelow(p.x, p.z, oldFeet);
   if (state.graceT <= 0 && newFeet <= surf) {
+    if (!state.grounded && v.y < -4) { sfx.thud(-v.y / 20); state.landT = 0.3; }
     p.y = surf + CFG.bodyHalf;
     if (v.y < 0) v.y = 0;
     state.grounded = true;
@@ -763,6 +1279,16 @@ function update(dt) {
     if (keys.KeyE) state.ropeLen = clamp(state.ropeLen + 12 * dt, CFG.ropeMin, CFG.ropeMax);
   }
 
+  // Dive tracking: falling fast in the air builds acceleration and stored dive speed
+  if (!state.grounded && !state.attached && state.vel.y < -10) {
+    state.diveT += dt;
+    state.diveSpeed = Math.max(state.diveSpeed, -state.vel.y);
+  } else {
+    state.diveT = Math.max(0, state.diveT - dt * 3);
+    if (state.diveT <= 0) state.diveSpeed = 0;
+  }
+  state.diveAccel = Math.min(0.6, state.diveT * 0.3);
+
   if (actions.swing) { actions.swing = false; doSwing(); }
   if (actions.jump)  { actions.jump = false;  doJump(); }
 
@@ -783,6 +1309,8 @@ function update(dt) {
   // Wall cling: airborne, touching a façade, and pushing into it
   clingGrace = touchingWall ? 0.12 : Math.max(0, clingGrace - dt);
   state.clinging = (touchingWall || clingGrace > 0) && !state.grounded && !state.attached;
+  if (state.clinging && !wasClinging) sfx.stick();
+  wasClinging = state.clinging;
 
   // Mantle: climbing up past the roof edge pops the hero onto the roof
   if (state.clinging && touchCol && (keys.KeyW || keys.ArrowUp) &&
@@ -859,13 +1387,21 @@ function attach(pt, wallNormal) {
   // Lock the swing to one plane defined by the initial radial and forward
   // tangent directions. This stops the player orbiting around the building.
   state.swingForward.copy(tmpB);
-  state.swingPlaneNormal.crossVectors(tmpA, tmpB);
+  // Steep rope (anchor above): plane through the rope and the travel direction.
+  // Shallow rope (anchor to the side): vertical plane through the rope, so the hero
+  // swings up and down along the rope instead of orbiting the building.
+  if (Math.abs(tmpA.y) >= 0.5) state.swingPlaneNormal.crossVectors(tmpA, tmpB);
+  else state.swingPlaneNormal.crossVectors(tmpA, UP);
   if (state.swingPlaneNormal.lengthSq() < 1e-5) {
     state.swingPlaneNormal.copy(camRight()).setY(0);
     state.swingPlaneNormal.addScaledVector(tmpA, -state.swingPlaneNormal.dot(tmpA));
   }
   if (state.swingPlaneNormal.lengthSq() > 1e-5) state.swingPlaneNormal.normalize();
   else state.swingPlaneNormal.set(0, 0, 0);
+  if (state.swingPlaneNormal.lengthSq() > 0.5) {
+    tmpB.addScaledVector(state.swingPlaneNormal, -tmpB.dot(state.swingPlaneNormal));
+    if (tmpB.lengthSq() > 1e-5) tmpB.normalize();
+  }
 
   // Deliberately initialise only tangential forward velocity. Radial velocity
   // is not allowed to pull the character into or away from the wall.
@@ -880,6 +1416,7 @@ function attach(pt, wallNormal) {
 
 function doSwing() {
   if (!state.running) return;
+  if (!state.attached) sfx.zip();
 
   // A second web input releases the rope and preserves the swing's momentum.
   if (state.attached) {
@@ -907,6 +1444,7 @@ function doSwing() {
 
   // Refresh aim after the automatic hop so the web targets a side building
   // from the player's new position, not an old/stale target.
+  airRoll = CFG.airAnchorMin + Math.random() * (CFG.airAnchorMax - CFG.airAnchorMin);
   updateTarget();
 
   if (state.target && state.target.valid) {
@@ -965,7 +1503,7 @@ function doJump() {
   if (state.airJumpsRemaining > 0) {
     state.airJumpsRemaining--;
     // A distinct upward impulse; horizontal momentum is preserved.
-    state.vel.y = Math.max(state.vel.y, 0) + CFG.jumpSpeed * 0.82;
+    state.vel.y = Math.max(state.vel.y, 0) + CFG.airJumpSpeed;
     state.graceT = Math.max(state.graceT, 0.05);
   }
 }
@@ -981,6 +1519,8 @@ const targetForward = new THREE.Vector3();
 const targetRight = new THREE.Vector3();
 const targetRayDir = new THREE.Vector3();
 let shot = null;                         // miss animation {t, to}
+
+let airRoll = 0.375;   // random 0.25..0.5 chosen on each fire
 
 function updateTarget() {
   // The character keeps travelling forward, but webs are deliberately fired
@@ -1046,7 +1586,15 @@ function updateTarget() {
       if (collider && hit.face && Math.abs(hit.face.normal.y) < 0.5) {
         // Anchor on the TOP EDGE of the building: the roof line directly above
         // the hit point, nudged just outside the façade so the web sits on the edge.
-        pt.y = CFG.anchorHeightFrac * collider.top;   // attach at 80% of the building's height
+        // Attach height: 60% of the building. In the air, go higher than the hero by a
+        // random 25-50% of the hero's height, so the swing keeps its momentum.
+        let ay = CFG.anchorHeightFrac * collider.top;
+        if (!state.grounded) {
+          ay = Math.max(ay,
+                        state.pos.y * (1 + airRoll),
+                        state.pos.y + CFG.airAnchorMinRise);
+        }
+        pt.y = Math.min(ay, collider.top - 1.0);     // never above the roof
         pt.addScaledVector(hitNormal, 0.8);             // sit just outside the façade
       }
       // The anchor has to be clearly above the hero, or there is no pendulum to swing.
@@ -1058,7 +1606,7 @@ function updateTarget() {
 
       // Prefer a useful rope length around 26 m, with a slight preference for
       // the less extreme diagonal rays. Either the left or right side may win.
-      const score = Math.abs(dist - 18) + angleDeg * 0.05;   // prefer shorter ropes   // prefer shorter ropes: lower swing
+      const score = Math.abs(dist - 12) + angleDeg * 0.05;   // prefer shorter ropes   // prefer shorter ropes: lower swing
       if (score < bestScore) {
         bestScore = score;
         best = {
@@ -1211,7 +1759,8 @@ function updateCamera(dt) {
   camLow += ((state.attached ? 1 : 0) - camLow) * (1 - Math.exp(-3 * dt));
   const baseY = visPos.y + 0.4;
   const focus = tmpF.set(visPos.x, baseY + 4.0 * camLow, visPos.z);
-  const dist = 8.5 + 1.5 * camLow;
+  const spdC = state.vel.length();
+  const dist = 8.5 + 1.5 * camLow + clamp((spdC - 12) * 0.08, 0, 3);   // pulls back as speed grows
   const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
   const want = tmpC.set(
     focus.x - f.x * dist * cp,
@@ -1225,7 +1774,7 @@ function updateCamera(dt) {
 
   // Subtle FOV kick with speed for a sense of velocity
   const speed = state.vel.length();
-  const fovT = 62 + clamp((speed - 8) * 0.4, 0, 14);
+  const fovT = 62 + clamp((speed - 8) * 0.4, 0, 22);
   camera.fov += (fovT - camera.fov) * (1 - Math.exp(-4 * dt));
   camera.updateProjectionMatrix();
   camera.updateMatrixWorld();
@@ -1380,9 +1929,10 @@ function setVariant(v) {
 document.querySelectorAll('.vbtn').forEach(b => {
   b.addEventListener('click', () => setVariant(b.dataset.variant));
 });
-suitBtn.addEventListener('click', () => setVariant(variant === 'red' ? 'cyan' : 'red'));
+suitBtn.addEventListener('click', () => { const order = ['red', 'cyan', 'navy']; setVariant(order[(order.indexOf(variant) + 1) % order.length]); });
 
 playBtn.addEventListener('click', () => {
+  initAudio();
   overlay.classList.add('hidden');
   hud.classList.remove('hidden');
   resetPlayer();
@@ -1409,6 +1959,7 @@ function poseTargets() {
     Object.assign(T, { lean: 0.55, armL: 0.6 + 0.12 * s, elbL: 0.2,
                        legR: -0.5 + 0.15 * s, legL: 0.6 - 0.15 * s,
                        kneeR: 0.9, kneeL: 0.1, lsR: 0, lsL: 0.15 });
+
   } else if (state.clinging) {
     // Spider-style: pressed to the wall, arms reaching up, legs spread and alternating
     const s = Math.sin(state.phase);
@@ -1419,17 +1970,32 @@ function poseTargets() {
     if (state.vel.y > 0.5) {
       Object.assign(T, { lean: 0.12, armR: -1.9, armL: -1.9, elbR: 0.2, elbL: 0.2,
                          legR: -0.5, legL: 0.3, kneeR: 0.9, kneeL: 0.6 });
+    } else if (state.diveT > 0.2) {
+      // Head-first dive: body pitched forward, arms tucked, legs together
+      Object.assign(T, { lean: 1.15, armR: 0.15, armL: 0.15, spR: 0.1, spL: -0.1, legR: 0.05, legL: 0.05, kneeR: 0.05, kneeL: 0.05 });
     } else {
       Object.assign(T, { lean: -0.05, armR: -0.2, armL: -0.2, spR: -0.9, spL: 0.9,
                          legR: 0.1, legL: -0.1, kneeR: 0.2, kneeL: 0.2 });
     }
   } else {
-    const amp = Math.min(1, sp / (state.sprinting ? CFG.sprintSpeed : CFG.moveSpeed));
-    const s = Math.sin(state.phase) * amp;
-    Object.assign(T, { lean: 0.05 + amp * 0.1, armR: -s * 0.6, armL: s * 0.6,
-                       elbR: 0.25 + amp * 0.2, elbL: 0.25 + amp * 0.2,
-                       legR: s * 0.7, legL: -s * 0.7,
-                       kneeR: Math.max(0, -s) * 0.9, kneeL: Math.max(0, s) * 0.9 });
+    // Walk/run gait: arms and legs swing in opposition, the knee bends as the leg
+    // swings forward, and the torso leans into faster strides.
+    const mv = Math.min(1, sp / 1.2);                                      // blend in from standing
+    const runT = Math.min(1, Math.max(0, (sp - 6) / (CFG.sprintSpeed - 6)));
+    const legA = (0.5 + 0.45 * runT) * mv;
+    const armA = (0.45 + 0.4 * runT) * mv;
+    const p = state.phase;
+    const sR = Math.sin(p), cR = Math.cos(p);
+    const sL = Math.sin(p + Math.PI), cL = Math.cos(p + Math.PI);
+    const flex = 0.15 + 0.85 * runT;
+    Object.assign(T, {
+      lean: (0.05 + 0.2 * runT) * mv,
+      legR: legA * sR,  legL: legA * sL,
+      kneeR: flex * Math.max(0, -cR) * mv,
+      kneeL: flex * Math.max(0, -cL) * mv,
+      armR: -armA * sR, armL: -armA * sL,        // opposite the same-side leg
+      elbR: 0.3 + 0.7 * runT * mv, elbL: 0.3 + 0.7 * runT * mv,
+    });
   }
   return T;
 }
@@ -1442,7 +2008,6 @@ let miniTimer = 0;
 /* ---------- Minimap ---------- */
 const miniCanvas = document.getElementById('mini');
 const miniCtx = miniCanvas.getContext('2d');
-const MAP_EXT = GRID * BLOCK + HALF;   // half-size of the city in metres
 document.getElementById('mapSize').textContent = `MAP ${MAP_EXT * 2} × ${MAP_EXT * 2} m`;
 
 function drawMinimap() {
@@ -1477,7 +2042,7 @@ function updateVisuals(dt) {
 
   // Facing follows horizontal velocity
   if (sp > 0.8) state.facing = lerpAngle(state.facing, Math.atan2(v.x, v.z), 1 - Math.exp(-10 * dt));
-  if (state.grounded) state.phase += sp * dt * 1.6;
+  if (state.grounded) state.phase += dt * 2 * Math.PI * (1.1 + 0.12 * sp);
   if (state.attached) state.phase += (sp + Math.abs(v.y)) * dt * 0.6;
   if (state.clinging) {
     state.phase += (sp + Math.abs(v.y)) * dt * 0.9;
@@ -1490,6 +2055,10 @@ function updateVisuals(dt) {
 
   // Limb poses (smoothly approached)
   const T = poseTargets();
+  // Landing: knees bend and the body dips for a moment, then recovers
+  state.landT = Math.max(0, state.landT - dt);
+  const land = state.landT / 0.3;
+  T.kneeR += 0.7 * land; T.kneeL += 0.7 * land; T.lean += 0.1 * land;
   if (state.attached) {
     _sw.subVectors(state.anchor, state.pos).normalize();
     _sw.applyAxisAngle(UP, -state.facing);            // world → rig local
@@ -1501,6 +2070,7 @@ function updateVisuals(dt) {
   }
   const k = 1 - Math.exp(-12 * dt);
   approach(parts.upper.rotation, 'x', T.lean, k);
+  approach(parts.upper.rotation, 'y', T.twist || 0, k);
   approach(parts.armR.rotation, 'x', T.armR, k);
   approach(parts.armL.rotation, 'x', T.armL, k);
   approach(parts.armR.rotation, 'z', T.spR, k);
@@ -1511,6 +2081,8 @@ function updateVisuals(dt) {
   approach(parts.legL.rotation, 'x', T.legL, k);
   approach(parts.kneeR.rotation, 'x', T.kneeR, k);
   approach(parts.kneeL.rotation, 'x', T.kneeL, k);
+  // Stride bounce: spine rises/falls so arms and head follow; landing dips it
+  parts.upper.position.y = (state.grounded && !state.attached ? 0.035 * Math.abs(Math.sin(state.phase * 2)) * Math.min(1, sp / 6) : 0) - 0.12 * land;
   approach(parts.legR.rotation, 'z', T.lsR, k);
   approach(parts.legL.rotation, 'z', T.lsL, k);
 
@@ -1557,11 +2129,16 @@ function frame(now) {
     state.yaw += dt * 0.08;                          // slow orbit on the title screen
   }
 
+  updateWind(dt);
+  shoreCool = Math.max(0, shoreCool - dt);
+  updateSplash(dt);
+  updateEnvironment(dt);
   updateVisualPos(dt);
   updateCamera(dt);
   updateTarget();
   updateWebVisuals(dt);
   updateVisuals(dt);
+  updateSkin();
 
   miniTimer -= dt;
   if (miniTimer <= 0) { miniTimer = 0.1; drawMinimap(); }
