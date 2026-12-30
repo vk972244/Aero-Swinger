@@ -149,6 +149,11 @@
     background: #B7791F; border-width: 2px;
   }
   #sprintBtn.on { background: #F6C453; color: var(--ink); }
+  #zipBtn, #wallBtn { width: 68px; height: 68px; font-size: 11px; border-width: 2px; }
+  #zipBtn { background: #2B6CB0; }
+  #zipBtn.on { background: var(--cyan); color: var(--ink); }
+  #wallBtn { background: #4A5568; }
+  #wallBtn.on { background: #CBD5E0; color: var(--ink); }
 
   /* Touch controls only on touch-first devices; keyboard hint on desktop */
   @media (pointer: fine) {
@@ -199,7 +204,7 @@
 </div>
 
 <div id="cross"></div>
-<div id="hint">WASD move · Shift sprint · Click / F web swing · Space jump / double-jump · Drag look</div>
+<div id="hint">WASD move · Shift sprint · Click / F web swing · Z zip to point · X stick to wall · Space jump · Drag look</div>
 
 <!-- Touch controls -->
 <div id="joy"><div id="knob"></div></div>
@@ -207,6 +212,8 @@
   <button id="swingBtn" class="act">SWING</button>
   <button id="jumpBtn" class="act">JUMP</button>
   <button id="sprintBtn" class="act">SPRINT</button>
+  <button id="zipBtn" class="act small">ZIP</button>
+  <button id="wallBtn" class="act small">WALL</button>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
@@ -229,10 +236,10 @@
 /* ---------- 1. Config ---------- */
 const CFG = {
   gravity: 30,          // m/s²
-  moveSpeed: 8.5,       // normal ground speed
-  sprintSpeed: 14.5,    // held sprint speed (Shift / mobile button)
+  moveSpeed: 7.5,       // normal ground speed
+  sprintSpeed: 13,    // held sprint speed (Shift / mobile button)
   groundAccel: 14,      // how snappy ground movement is
-  airAccel: 9,          // air control acceleration (keeps momentum)
+  airAccel: 7,          // air control acceleration (keeps momentum)
   airSteer: 1.8,        // mid-air steering: how fast momentum turns toward WASD (keeps speed)
   jumpSpeed: 17,        // ground jump: about 4.8 m high (was 2.4 m)
   airJumpSpeed: 13.9,   // mid-air jump: about 3.2 m high (double the old one)
@@ -268,6 +275,7 @@ const CFG = {
   bodyHalf: 0.95,       // distance from body centre (hips) to feet
   bodyRadius: 0.42,
   swingClearance: 2.5,  // while swinging, keep this distance from building walls (m)     // horizontal collision radius
+  terminalSpeed: 55,    // hard cap on fall speed (m/s)
   substeps: 4,          // physics substeps per frame for stable rope/collisions
 };
 
@@ -986,6 +994,7 @@ function buildCharacter(variant) {
 
   // Pose system drives the bones through the same names it always used
   Object.assign(parts, {
+    root: bones.root,
     upper: bones.spine,
     armR: bones.armR, elbR: bones.elbR,
     armL: bones.armL, elbL: bones.elbL,
@@ -1019,7 +1028,11 @@ const state = {
   running: false,
   camInit: false,
   landT: 0,
-  diveT: 0, diveSpeed: 0, swingVariant: 0, diveAccel: 0,                      // time left in the landing knee-bend (s)
+  diveT: 0, diveSpeed: 0, swingVariant: 0, diveAccel: 0,
+  zip: null,                      // point-to-point zip in progress
+  stuck: false,                   // stuck flat against a wall
+  stickN: new THREE.Vector3(0, 0, 1), stickPoint: new THREE.Vector3(), stickTop: 0,
+  wallVel: new THREE.Vector3(), stickCol: -1, diveBlend: 0,   // wall-run momentum, wall collider, dive blend 0..1                      // time left in the landing knee-bend (s)
 };
 
 // Scratch vectors (avoid per-frame allocations)
@@ -1034,6 +1047,7 @@ function updateVisualPos(dt) {
 
 function resetPlayer() {
   state.pos.copy(SPAWN);
+  state.zip = null; state.stuck = false;
   state.vel.set(0, 0, 0);
   state.grounded = true;
   state.attached = false;
@@ -1207,6 +1221,7 @@ function physicsStep(h, input) {
     v.multiplyScalar(Math.exp(-CFG.airDrag * h));
   } else {
     v.y -= CFG.gravity * h * (1 + state.diveAccel);
+    v.y = Math.max(v.y, -CFG.terminalSpeed);
     if (state.clinging) {
       // Wall crawl: W climbs, S drops, other input moves along the façade (Shift runs).
       const up = (keys.KeyW || keys.ArrowUp) ? 1 : (keys.KeyS || keys.ArrowDown) ? -1 : 0;
@@ -1267,6 +1282,11 @@ function update(dt) {
   const input = readInput();
   state.sprinting = !!(keys.ShiftLeft || keys.ShiftRight || mobileSprintHeld);
 
+  if (actions.zip) { actions.zip = false; doZip(); }
+  if (actions.wall) { actions.wall = false; doWall(); }
+  if (state.zip) { zipUpdate(dt); return; }
+  if (state.stuck) { stickUpdate(dt, input); return; }
+
   // Reel pull: right after firing, the rope shortens and draws the hero toward the anchor
   if (state.attached && reelTarget > 0 && state.ropeLen > reelTarget) {
     state.ropeLen = Math.max(reelTarget, state.ropeLen - CFG.webPullSpeed * dt);
@@ -1312,6 +1332,22 @@ function update(dt) {
   if (state.clinging && !wasClinging) sfx.stick();
   wasClinging = state.clinging;
 
+  // Swing into wall-run: side contact at speed keeps the forward momentum and runs along the wall
+  if (state.attached && touchingWall && touchCol) {
+    const N0 = wallN.clone();
+    const tan = state.vel.clone().addScaledVector(N0, -state.vel.dot(N0));
+    if (tan.length() > 14) {
+      detach();
+      state.stuck = true; state.clinging = true; state.grounded = false;
+      state.stickN.copy(N0);
+      state.stickPoint.copy(state.pos).addScaledVector(N0, -CFG.bodyRadius);
+      state.stickTop = touchCol.top;
+      state.stickCol = colliders.indexOf(touchCol);
+      state.wallVel.copy(tan); state.wallVel.y = state.vel.y;
+      wallN.copy(N0);
+    }
+  }
+
   // Mantle: climbing up past the roof edge pops the hero onto the roof
   if (state.clinging && touchCol && (keys.KeyW || keys.ArrowUp) &&
       state.pos.y - CFG.bodyHalf >= touchCol.top - 0.8) {
@@ -1326,6 +1362,140 @@ function update(dt) {
   }
 
   if (state.pos.y < -40) resetPlayer();                 // safety respawn
+}
+
+// ---- Zip (Z): point-to-point pull toward the aimed face, ledge or roof corner ----
+function aimHit() {
+  raycaster.setFromCamera(centerNDC, camera);
+  raycaster.near = 0.5;
+  raycaster.far = CFG.webRange;
+  const hits = raycaster.intersectObjects(buildingMeshes, false);
+  return hits.length ? hits[0] : null;
+}
+function faceNormal(hit) {
+  return hit.face
+    ? hit.face.normal.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize()
+    : new THREE.Vector3(0, 0, 1);
+}
+function doZip() {
+  if (!state.running) return;
+  const hit = aimHit();
+  if (!hit || hit.distance < 5) return;
+  const n = faceNormal(hit);
+  const idx = buildingMeshes.indexOf(hit.object);
+  const col = idx >= 0 ? colliders[idx] : null;
+  const target = hit.point.clone().addScaledVector(n, 0.8);
+  let kind = 'zip';
+  if (col && hit.point.y > col.top - 2.5) {           // near the roof: perch on the ledge
+    target.y = col.top + CFG.bodyHalf; kind = 'ledge';
+  }
+  if (state.attached) detach();
+  state.stuck = false;
+  state.zip = { target, kind, speed: 12, t: 0, dir: new THREE.Vector3() };
+  state.grounded = false;
+  sfx.zip();
+}
+function zipUpdate(dt) {
+  const z = state.zip;
+  z.t += dt;
+  z.speed = Math.min(60, z.speed + 90 * dt);          // high acceleration toward the anchor
+  shot = { t: 0.12, to: z.target.clone() };           // tether stays taut to the point
+  const to = tmpA.subVectors(z.target, state.pos);
+  const d = to.length();
+  if (d > 1e-4) z.dir.copy(to).divideScalar(d);
+  if (d <= 1.2 || z.t > 3) {
+    state.zip = null; shot = null;
+    state.pos.copy(z.target);
+    if (z.kind === 'wall') {                           // latch flat against the wall
+      state.stuck = true; state.clinging = true; state.grounded = false;
+      state.stickN.copy(z.n); state.stickPoint.copy(z.face); state.stickTop = z.top;
+      state.stickCol = z.idx; state.wallVel.set(0, 0, 0);
+      wallN.copy(z.n); state.vel.set(0, 0, 0);
+      return;
+    }
+    if (z.kind === 'ledge') {                          // perch on the roof
+      state.vel.set(0, 0, 0); state.grounded = true; state.airJumpsRemaining = 1;
+    } else {                                           // keep forward momentum on release
+      state.vel.copy(z.dir).multiplyScalar(z.speed * 0.7);
+      state.grounded = false;
+    }
+    return;
+  }
+  state.pos.addScaledVector(z.dir, Math.min(d, z.speed * dt));
+  state.vel.copy(z.dir).multiplyScalar(z.speed);
+  state.grounded = false;
+}
+
+// ---- Wall (X): fire to a vertical wall, latch flat against it, then move on the surface ----
+function doWall() {
+  if (!state.running) return;
+  const hit = aimHit();
+  if (!hit || hit.distance < 4 || !hit.face || Math.abs(hit.face.normal.y) >= 0.5) return;
+  const n = faceNormal(hit);
+  const idx = buildingMeshes.indexOf(hit.object);
+  const col = idx >= 0 ? colliders[idx] : null;
+  const target = hit.point.clone().addScaledVector(n, CFG.bodyRadius + 0.05);
+  if (state.attached) detach();
+  state.stuck = false;
+  state.zip = { target, kind: 'wall', speed: 20, t: 0, dir: new THREE.Vector3(), n: n.clone(),
+                face: hit.point.clone(), top: col ? col.top : 200, idx: idx };
+  state.grounded = false;
+  sfx.zip();
+}
+// Wall pose: crouched when slow, angled sprint along the wall when fast
+function wallPose(speed, phase) {
+  const r = Math.min(1, speed / 8);                    // 0 = crouched on the wall, 1 = running along it
+  const s = Math.sin(phase), c = Math.cos(phase);
+  return {
+    lean: 0.2 + 0.35 * r,
+    armR: -2.5 * (1 - r) - 1.0 * s * r, armL: -2.5 * (1 - r) + 1.0 * s * r,
+    elbR: 0.3, elbL: 0.3,
+    legR: -0.3 * (1 - r) + 0.7 * s * r, legL: -0.3 * (1 - r) - 0.7 * s * r,
+    kneeR: 1.1 * (1 - r) + 0.8 * Math.max(0, -c) * r, kneeL: 1.1 * (1 - r) + 0.8 * Math.max(0, c) * r,
+    lsR: -0.3, lsL: 0.3,
+  };
+}
+
+// Wall-run: stuck to a wall, the body moves along the surface with momentum (no gravity).
+// Forward/sprint runs along the wall, W adds an upward diagonal, and letting go coasts to a stop.
+function stickUpdate(dt, input) {
+  const N = state.stickN;
+  const T = tmpC.crossVectors(UP, N).normalize();     // horizontal direction along the wall
+  const along = input.dot(T);
+  const up = (keys.KeyW || keys.ArrowUp) ? 1 : (keys.KeyS || keys.ArrowDown) ? -1 : 0;
+  const held = Math.abs(along) > 0.2 || up !== 0;
+  const vmax = state.sprinting ? 12 : 7;
+  const wv = state.wallVel;
+  const k = 1 - Math.exp(-(held ? 6 : 1.2) * dt);      // pushing builds speed; coasting drags it down
+  const tanCur = wv.dot(T), vyCur = wv.y;
+  const tanNew = tanCur + (along * vmax - tanCur) * k;
+  const vyNew = vyCur + ((up > 0 ? 6 : up < 0 ? -6 : 0) - vyCur) * k;
+  wv.copy(T).multiplyScalar(tanNew); wv.y = vyNew;
+  state.stickPoint.addScaledVector(wv, dt);
+  const p = state.stickPoint;
+
+  if (p.y < 1.2) {                                    // slid down to the street: let go
+    state.stuck = false; state.clinging = false; state.vel.copy(wv);
+    return;
+  }
+  if (p.y > state.stickTop - 0.8) {                   // reached the roof edge: step onto the roof
+    state.stuck = false; state.clinging = false; state.grounded = true;
+    state.pos.set(p.x - N.x * 0.6, state.stickTop + CFG.bodyHalf, p.z - N.z * 0.6);
+    state.vel.set(0, 0, 0); state.airJumpsRemaining = 1;
+    return;
+  }
+  const col = colliders[state.stickCol];
+  if (col && (p.x < col.minX - 0.6 || p.x > col.maxX + 0.6 || p.z < col.minZ - 0.6 || p.z > col.maxZ + 0.6)) {
+    // ran off the end of this wall: leave with the momentum, pushed away from the face
+    state.stuck = false; state.clinging = false; state.grounded = false;
+    state.pos.copy(p).addScaledVector(N, CFG.bodyRadius + 0.05);
+    state.vel.copy(wv).addScaledVector(N, 3);
+    return;
+  }
+  state.pos.copy(p).addScaledVector(N, CFG.bodyRadius + 0.05);
+  state.vel.copy(wv);                                 // visuals read this for the run cycle
+  state.clinging = true; state.grounded = false; state.attached = false;
+  wallN.copy(N);
 }
 
 function detach() {
@@ -1416,6 +1586,8 @@ function attach(pt, wallNormal) {
 
 function doSwing() {
   if (!state.running) return;
+  if (!state.attached && state.grounded) return;   // web fires only while falling / in the air
+  state.stuck = false; state.zip = null;   // swinging releases the wall or a zip
   if (!state.attached) sfx.zip();
 
   // A second web input releases the rope and preserves the swing's momentum.
@@ -1481,9 +1653,11 @@ function doJump() {
   }
 
   if (state.clinging) {                               // wall jump: push off the façade
+    const wasStuck = state.stuck; state.stuck = false;
     state.vel.x = wallN.x * CFG.wallJumpPush;
     state.vel.z = wallN.z * CFG.wallJumpPush;
     state.vel.y = CFG.jumpSpeed * 0.9;
+    if (wasStuck) state.vel.addScaledVector(state.wallVel, 0.4);   // run momentum carries into the jump
     state.pos.addScaledVector(wallN, 0.25);
     state.clinging = false;
     clingGrace = 0;
@@ -1547,6 +1721,12 @@ function updateTarget() {
   let bestScore = Infinity;
   let fallbackSet = false;
 
+  const reach = clamp(40 + Math.abs(Math.min(0, state.vel.y)) * 3, 40, CFG.webRange);   // faster fall = longer line
+  // Sphere-style trace: the same fan of rays is cast from a small cross of origins around the
+  // hand, so the grapple finds edges and corners first instead of flat faces.
+  const THICK = [[0, 0], [0.7, 0], [-0.7, 0], [0, 0.7], [0, -0.7]];
+  for (const off of THICK) {
+    probeOrigin.copy(webOrigin).addScaledVector(targetRight, off[0]).addScaledVector(UP, off[1]);
   for (const side of [-1, 1]) {
     for (const angleDeg of sideAngles) {
       const a = angleDeg * Math.PI / 180;
@@ -1555,12 +1735,12 @@ function updateTarget() {
       targetRayDir.y = 0.4;                 // aim up-and-forward so the rope sits above the hero
       targetRayDir.normalize();
 
-      raycaster.set(webOrigin, targetRayDir);
+      raycaster.set(probeOrigin, targetRayDir);
       raycaster.near = 0.25;
       raycaster.far = CFG.webRange;
 
       if (!fallbackSet) {
-        aimPoint.copy(webOrigin).addScaledVector(targetRayDir, CFG.webRange);
+        aimPoint.copy(probeOrigin).addScaledVector(targetRayDir, CFG.webRange);
         fallbackSet = true;
       }
 
@@ -1577,7 +1757,7 @@ function updateTarget() {
       // or get pushed back into the same façade by wall collision resolution.
       const hitNormal = hit.face
         ? hit.face.normal.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize()
-        : new THREE.Vector3().subVectors(webOrigin, pt).setY(0).normalize();
+        : new THREE.Vector3().subVectors(probeOrigin, pt).setY(0).normalize();
       if (hitNormal.lengthSq() < 1e-5) hitNormal.set(0, 0, 1);
 
       // Only buildings whose roof is clearly above the hero can anchor a pendulum.
@@ -1600,13 +1780,16 @@ function updateTarget() {
       // The anchor has to be clearly above the hero, or there is no pendulum to swing.
       if (pt.y < state.pos.y + 3) continue;
 
-      const dist = pt.distanceTo(webOrigin);
+      const dist = pt.distanceTo(probeOrigin);
       // Avoid very short ropes; favour a medium/long side anchor for a visible arc.
-      if (dist < Math.max(CFG.webMin, 7) || dist > CFG.webRange) continue;
+      if (dist < Math.max(CFG.webMin, 7) || dist > reach) continue;
 
       // Prefer a useful rope length around 26 m, with a slight preference for
       // the less extreme diagonal rays. Either the left or right side may win.
-      const score = Math.abs(dist - 12) + angleDeg * 0.05;   // prefer shorter ropes   // prefer shorter ropes: lower swing
+      const cornerDist = collider ? Math.min(Math.min(Math.abs(pt.x - collider.minX), Math.abs(pt.x - collider.maxX)),
+                                              Math.min(Math.abs(pt.z - collider.minZ), Math.abs(pt.z - collider.maxZ))) : 99;
+      const cornerBonus = cornerDist < 3 ? 3 : 0;          // corners win over plain façade points
+      const score = Math.abs(dist - 12) + angleDeg * 0.05 - cornerBonus;   // prefer shorter ropes   // prefer shorter ropes: lower swing
       if (score < bestScore) {
         bestScore = score;
         best = {
@@ -1619,6 +1802,8 @@ function updateTarget() {
         };
       }
     }
+  }
+
   }
 
   if (best) {
@@ -1753,28 +1938,53 @@ function camRight()   { return new THREE.Vector3(Math.cos(state.yaw), 0, -Math.s
 
 let camLow = 0;   // 0 = normal chase cam, 1 = low cam looking up at the swing
 
+// Spring arm: the camera sits on an arm that pivots at the hero.
+// - the arm shortens when a building would block the view, and eases back out;
+// - the arm yaws sideways with lateral movement (turns lead the camera);
+// - the camera follows with exponential smoothing (lerp).
+let armLen = 8.5, camYawLag = 0;
+const _armRay = new THREE.Raycaster();
+const probeOrigin = new THREE.Vector3();   // grapple trace origin (sphere-style probes)
+const _armDir = new THREE.Vector3(), _armPos = new THREE.Vector3();
 function updateCamera(dt) {
-  const f = camForward();
-  // Blend to a low, upward-looking camera while swinging so the arc's height reads on screen.
   camLow += ((state.attached ? 1 : 0) - camLow) * (1 - Math.exp(-3 * dt));
   const baseY = visPos.y + 0.4;
-  const focus = tmpF.set(visPos.x, baseY + 4.0 * camLow, visPos.z);
   const spdC = state.vel.length();
-  const dist = 8.5 + 1.5 * camLow + clamp((spdC - 12) * 0.08, 0, 3);   // pulls back as speed grows
+
+  // Rotation tied to movement: lateral velocity pulls the arm into the turn
+  const lateral = state.vel.dot(camRight());
+  const lagTarget = clamp(lateral * 0.012, -0.18, 0.18);
+  camYawLag += (lagTarget - camYawLag) * (1 - Math.exp(-4 * dt));
+  const yaw = state.yaw + camYawLag;
+  const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+
+  const focus = tmpF.set(visPos.x, baseY + 4.0 * camLow, visPos.z);
+  const dist = 8.5 + 1.5 * camLow + clamp((spdC - 12) * 0.08, 0, 3);   // pulls back with speed
   const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
   const want = tmpC.set(
-    focus.x - f.x * dist * cp,
+    focus.x - fx * dist * cp,
     baseY + (1.2 - 2.2 * camLow) + dist * sp,
-    focus.z - f.z * dist * cp
+    focus.z - fz * dist * cp
   );
 
-  if (!state.camInit) { camera.position.copy(want); state.camInit = true; }
-  else camera.position.lerp(want, 1 - Math.exp(-7 * dt));
+  // Spring arm: cast from the focus toward the desired spot; stop short of any building in the way
+  const full = _armDir.subVectors(want, focus).length();
+  _armDir.divideScalar(full);
+  _armRay.set(focus, _armDir);
+  _armRay.near = 0.1; _armRay.far = full;
+  const hits = _armRay.intersectObjects(buildingMeshes, false);
+  const target = hits.length ? Math.max(1.2, hits[0].distance - 0.4) : full;
+  armLen += (target - armLen) * (1 - Math.exp((target < armLen ? -18 : -4) * dt));   // snap in fast, ease out slowly
+  const armPos = _armPos.copy(focus).addScaledVector(_armDir, armLen);
+
+  // Smooth follow
+  if (!state.camInit) { camera.position.copy(want); armLen = full; state.camInit = true; }
+  else camera.position.lerp(armPos, 1 - Math.exp(-7 * dt));
   camera.lookAt(focus);
 
-  // Subtle FOV kick with speed for a sense of velocity
+  // Subtle FOV kick with speed for a sense of velocity, wider while diving
   const speed = state.vel.length();
-  const fovT = 62 + clamp((speed - 8) * 0.4, 0, 22);
+  const fovT = 62 + clamp((speed - 8) * 0.4, 0, 22) + 8 * state.diveBlend;
   camera.fov += (fovT - camera.fov) * (1 - Math.exp(-4 * dt));
   camera.updateProjectionMatrix();
   camera.updateMatrixWorld();
@@ -1782,7 +1992,7 @@ function updateCamera(dt) {
 
 /* ---------- 8. Input ---------- */
 const keys = {};
-const actions = { jump: false, swing: false };
+const actions = { jump: false, swing: false, zip: false, wall: false };
 let mobileSprintHeld = false;
 const joy = { x: 0, y: 0 };
 const inputVec = new THREE.Vector3();
@@ -1806,6 +2016,8 @@ window.addEventListener('keydown', e => {
   if (e.repeat) return;
   if (e.code === 'Space') actions.jump = true;
   if (e.code === 'KeyF')  actions.swing = true;
+  if (e.code === 'KeyZ')  actions.zip = true;
+  if (e.code === 'KeyX')  actions.wall = true;
 });
 window.addEventListener('keyup', e => { keys[e.code] = false; });
 window.addEventListener('blur', () => {
@@ -1890,6 +2102,8 @@ function bindButton(el, onPress) {
 }
 bindButton(document.getElementById('jumpBtn'), () => { actions.jump = true; });
 bindButton(document.getElementById('swingBtn'), () => { actions.swing = true; });
+bindButton(document.getElementById('zipBtn'), () => { actions.zip = true; });
+bindButton(document.getElementById('wallBtn'), () => { actions.wall = true; });
 
 // Sprint is a hold action on touch devices, matching Shift on desktop.
 const sprintBtn = document.getElementById('sprintBtn');
@@ -1952,7 +2166,10 @@ function poseTargets() {
   const T = { lean: 0, armR: -0.1, armL: -0.1, elbR: 0.2, elbL: 0.2,
               legR: 0, legL: 0, kneeR: 0, kneeL: 0, spR: 0, spL: 0, lsR: 0, lsL: 0 };
   const sp = Math.hypot(state.vel.x, state.vel.z);
-  if (state.attached) {
+  if (state.zip) {
+    // Zip: tight forward-reaching posture
+    Object.assign(T, { lean: 0.9, armR: -1.7, armL: -1.7, elbR: 0.1, elbL: 0.1, legR: -0.4, legL: 0.4, kneeR: 0.5, kneeL: 0.5 });
+  } else if (state.attached) {
     // Spider-style swing: body leans into the swing, free arm and back leg trail,
     // front leg bends; the limbs sway with the pendulum. The web arm is set below.
     const s = Math.sin(state.phase);
@@ -1960,6 +2177,9 @@ function poseTargets() {
                        legR: -0.5 + 0.15 * s, legL: 0.6 - 0.15 * s,
                        kneeR: 0.9, kneeL: 0.1, lsR: 0, lsL: 0.15 });
 
+  } else if (state.stuck) {
+    // Wall run: crouched when still, angled sprint along the wall when moving
+    Object.assign(T, wallPose(state.vel.length(), state.phase));
   } else if (state.clinging) {
     // Spider-style: pressed to the wall, arms reaching up, legs spread and alternating
     const s = Math.sin(state.phase);
@@ -1972,7 +2192,7 @@ function poseTargets() {
                          legR: -0.5, legL: 0.3, kneeR: 0.9, kneeL: 0.6 });
     } else if (state.diveT > 0.2) {
       // Head-first dive: body pitched forward, arms tucked, legs together
-      Object.assign(T, { lean: 1.15, armR: 0.15, armL: 0.15, spR: 0.1, spL: -0.1, legR: 0.05, legL: 0.05, kneeR: 0.05, kneeL: 0.05 });
+      Object.assign(T, { lean: -0.12, armR: 0.15, armL: 0.15, spR: 0.1, spL: -0.1, legR: 0.05, legL: 0.05, kneeR: 0.05, kneeL: 0.05 });
     } else {
       Object.assign(T, { lean: -0.05, armR: -0.2, armL: -0.2, spR: -0.9, spL: 0.9,
                          legR: 0.1, legL: -0.1, kneeR: 0.2, kneeL: 0.2 });
@@ -2050,6 +2270,9 @@ function updateVisuals(dt) {
     state.facing = lerpAngle(state.facing, Math.atan2(-wallN.x, -wallN.z), 1 - Math.exp(-14 * dt));
   }
 
+  if (state.attached) {                               // turn the body toward the attachment point
+    state.facing = lerpAngle(state.facing, Math.atan2(state.anchor.x - p.x, state.anchor.z - p.z), 1 - Math.exp(-6 * dt));
+  }
   rig.position.set(visPos.x, visPos.y - CFG.bodyHalf, visPos.z);
   rig.rotation.y = state.facing;
 
@@ -2083,6 +2306,10 @@ function updateVisuals(dt) {
   approach(parts.kneeL.rotation, 'x', T.kneeL, k);
   // Stride bounce: spine rises/falls so arms and head follow; landing dips it
   parts.upper.position.y = (state.grounded && !state.attached ? 0.035 * Math.abs(Math.sin(state.phase * 2)) * Math.min(1, sp / 6) : 0) - 0.12 * land;
+  // Full-body head-first dive: the root (hip) bone inverts the whole body; blends in and out
+  const diveTarget = (!state.grounded && !state.attached && !state.clinging && !state.stuck && !state.zip && state.vel.y < -8) ? 1 : 0;
+  state.diveBlend += (diveTarget - state.diveBlend) * (1 - Math.exp(-(diveTarget ? 14 : 10) * dt));
+  parts.root.rotation.x = state.diveBlend * Math.PI * 0.97;
   approach(parts.legR.rotation, 'z', T.lsR, k);
   approach(parts.legL.rotation, 'z', T.lsL, k);
 
@@ -2117,6 +2344,37 @@ function updateVisuals(dt) {
   }
 }
 
+// Wind streaks: thin lines streaming past while diving
+const STREAKS = 36;
+const streakGeo = new THREE.BufferGeometry();
+streakGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(STREAKS * 6), 3));
+const streakMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false });
+const streaks = new THREE.LineSegments(streakGeo, streakMat);
+streaks.frustumCulled = false; streaks.visible = false; scene.add(streaks);
+const streakSeed = Array.from({ length: STREAKS }, () => ({ a: Math.random() * Math.PI * 2, r: 1 + Math.random() * 5, z: Math.random() * 30, len: 2 + Math.random() * 3 }));
+const _dv = new THREE.Vector3();
+function updateStreaks(dt) {
+  const b = state.diveBlend;
+  streaks.visible = b > 0.05;
+  if (!streaks.visible) return;
+  streakMat.opacity = 0.45 * b;
+  const sp = state.vel.length();
+  if (sp < 1e-3) return;
+  _dv.copy(state.vel).divideScalar(sp);
+  const arr = streakGeo.attributes.position.array;
+  const stretch = Math.min(1, sp / 30);
+  for (let i = 0; i < STREAKS; i++) {
+    const q = streakSeed[i];
+    q.z = (q.z + sp * dt * 0.8) % 30;
+    const sx = visPos.x + Math.cos(q.a) * q.r - _dv.x * (q.z + 4);
+    const sy = visPos.y + Math.sin(q.a) * q.r - _dv.y * (q.z + 4);
+    const sz = visPos.z - _dv.z * (q.z + 4);
+    const L = q.len * stretch;
+    arr.set([sx, sy, sz, sx - _dv.x * L, sy - _dv.y * L, sz - _dv.z * L], i * 6);
+  }
+  streakGeo.attributes.position.needsUpdate = true;
+}
+
 // Main loop
 let last = performance.now();
 function frame(now) {
@@ -2139,6 +2397,7 @@ function frame(now) {
   updateWebVisuals(dt);
   updateVisuals(dt);
   updateSkin();
+  updateStreaks(dt);
 
   miniTimer -= dt;
   if (miniTimer <= 0) { miniTimer = 0.1; drawMinimap(); }
